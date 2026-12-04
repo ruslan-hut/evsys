@@ -854,3 +854,25 @@ func TestSitePowerAlertMessage(t *testing.T) {
 		t.Fatalf("message %q", msg.Text)
 	}
 }
+
+// Charge points coming online or going offline are not announced in Telegram
+// (owner, 2026-12-04); other alerts still are.
+func TestOnlineStatusAlertIsNotSent(t *testing.T) {
+	bot := testBot(func(int64, string) {})
+	bot.OnAlert(&internal.EventMessage{ChargePointId: "PE00001", Info: "goes OFFLINE", Kind: internal.KindOnlineStatus})
+	bot.OnAlert(&internal.EventMessage{ChargePointId: "PE00001", Info: "comes online; was offline 5m", Kind: internal.KindOnlineStatus})
+	select {
+	case msg := <-bot.event:
+		t.Fatalf("online status sent: %q", msg.Text)
+	default:
+	}
+	bot.OnAlert(&internal.EventMessage{ChargePointId: "PE00001", Info: "billing failed"})
+	select {
+	case msg := <-bot.event:
+		if !strings.Contains(msg.Text, "billing failed") {
+			t.Fatalf("message %q", msg.Text)
+		}
+	default:
+		t.Fatal("other alerts must still be sent")
+	}
+}

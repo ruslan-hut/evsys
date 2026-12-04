@@ -38,4 +38,12 @@ type EventMessage struct {
 	Status        string      `json:"status,omitempty" bson:"status"`
 	Info          string      `json:"info,omitempty" bson:"info"`
 	Payload       interface{} `json:"payload,omitempty" bson:"payload"`
+	// Kind tells listeners apart events of the same type that some of them
+	// handle differently. Not serialized: webhook payloads and the outbox do not
+	// change.
+	Kind string `json:"-" bson:"-"`
 }
+
+// KindOnlineStatus marks the alert sent when a charge point comes online or
+// goes offline. Telegram skips it; webhooks still get it.
+const KindOnlineStatus = "online_status"
