@@ -128,6 +128,34 @@ func (w *warnLog) hasWarn(sub string) bool {
 	return false
 }
 
+type fakeAlerter struct {
+	mutex  sync.Mutex
+	alerts []string
+}
+
+func (a *fakeAlerter) SiteAlert(locationId, text string) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	a.alerts = append(a.alerts, locationId+": "+text)
+}
+
+func (a *fakeAlerter) all() []string {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	return append([]string{}, a.alerts...)
+}
+
+// count returns how many alerts contain sub.
+func (a *fakeAlerter) count(sub string) int {
+	n := 0
+	for _, s := range a.all() {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
+}
+
 type journalRepo struct {
 	stubRepo
 	jmutex    sync.Mutex
@@ -157,6 +185,7 @@ type siteFixture struct {
 	gok        *fakeGok
 	clock      *fakeClock
 	meter      *fakeMeter
+	alerts     *fakeAlerter
 }
 
 func newSiteFixture(t *testing.T, connectorCount int) *siteFixture {
@@ -175,9 +204,10 @@ func newSiteFixture(t *testing.T, connectorCount int) *siteFixture {
 	meter := &fakeMeter{}
 	site := newSiteController("loc1", DefaultSiteParams(),
 		newGokClient(gok.srv.URL, testToken, "agent", "ess"), clock.now)
-	lb.addSite(site, meter)
+	alerts := &fakeAlerter{}
+	lb.addSite(site, meter, alerts)
 	t.Cleanup(lb.StopSitePower)
-	return &siteFixture{lb, site, connectors, server, repo, log, gok, clock, meter}
+	return &siteFixture{lb, site, connectors, server, repo, log, gok, clock, meter, alerts}
 }
 
 // reading returns a fresh frame measured now.
@@ -250,7 +280,7 @@ func TestSitePowerOffKeepsSlots(t *testing.T) {
 	for name, conf := range configs {
 		t.Run(name, func(t *testing.T) {
 			lb, connectors := newTestBalancer(5)
-			lb.EnableSitePower(conf, &fakeMeter{})
+			lb.EnableSitePower(conf, &fakeMeter{}, &fakeAlerter{})
 			defer lb.StopSitePower()
 			if lb.sites["loc1"] != nil {
 				t.Fatal("loc1 under the dynamic limit")
@@ -460,4 +490,86 @@ func TestSitePowerLoop(t *testing.T) {
 	if got := lastLimit(f.server, 3); got != 137 {
 		t.Fatalf("timer did not lower the slot: %d A", got)
 	}
+}
+
+// Alerts go out once when a state begins and once when it ends, not on every
+// recalculation.
+func TestSiteAlertsOncePerState(t *testing.T) {
+	t.Run("safe mode", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.connectors[0].CurrentTransactionId = 1
+		f.gok.fail(http.StatusServiceUnavailable)
+		for i := 0; i < 5; i++ {
+			f.lb.pollSite(f.site)
+			f.lb.rebalanceSiteById(f.site, "timer")
+			f.clock.advance(30 * time.Second)
+		}
+		if n := f.alerts.count("SAFE MODE"); n != 1 {
+			t.Fatalf("%d safe mode alerts: %v", n, f.alerts.all())
+		}
+		for i := 0; i < 3; i++ {
+			f.reading(SiteReading{Soc: 50, LoadW: 1000})
+			f.lb.rebalanceSiteById(f.site, "timer")
+			f.clock.advance(30 * time.Second)
+		}
+		if n := f.alerts.count("Restored: site data back"); n != 1 {
+			t.Fatalf("%d recovery alerts: %v", n, f.alerts.all())
+		}
+		if !strings.HasPrefix(f.alerts.all()[0], "loc1: Site power: SAFE MODE") {
+			t.Fatalf("alert text %q", f.alerts.all()[0])
+		}
+	})
+
+	t.Run("budget below the minimum", func(t *testing.T) {
+		f := newSiteFixture(t, 3)
+		short := SiteReading{Soc: 5, LoadW: 93000, GridImportW: 93000}
+		for i := range f.connectors {
+			f.connectors[i].CurrentTransactionId = 10 + i
+		}
+		for i := 0; i < 5; i++ {
+			for j := range f.connectors {
+				f.meter.set(10+j, 0, f.clock.now())
+			}
+			f.reading(short)
+			f.lb.rebalanceSiteById(f.site, "timer")
+			f.clock.advance(30 * time.Second)
+		}
+		if n := f.alerts.count("below the minimum"); n != 1 {
+			t.Fatalf("%d alerts: %v", n, f.alerts.all())
+		}
+		// the uncontrolled load is gone; it is let go after the 5-minute hold
+		for i := 0; i < 14; i++ {
+			for j := range f.connectors {
+				f.meter.set(10+j, 0, f.clock.now())
+			}
+			f.reading(SiteReading{Soc: 5, LoadW: 1000, GridImportW: 1000})
+			f.lb.rebalanceSiteById(f.site, "timer")
+			f.clock.advance(30 * time.Second)
+		}
+		if n := f.alerts.count("Restored: budget"); n != 1 {
+			t.Fatalf("%d recovery alerts: %v", n, f.alerts.all())
+		}
+	})
+
+	t.Run("discharge not allowed", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(98) // the release after a restart is not news
+		if n := len(f.alerts.all()); n != 0 {
+			t.Fatalf("alerted the first release: %v", f.alerts.all())
+		}
+		for i := 0; i < 12; i++ { // two minutes of import without discharge
+			f.clock.advance(10 * time.Second)
+			f.reading(SiteReading{Soc: 98, LoadW: 50000, GridImportW: 50000})
+		}
+		if n := f.alerts.count("discharge NOT allowed"); n != 1 {
+			t.Fatalf("%d alerts: %v", n, f.alerts.all())
+		}
+		for i := 0; i < 12; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(SiteReading{Soc: 98, LoadW: 50000, BatteryW: 50000})
+		}
+		if n := f.alerts.count("Restored: battery discharging"); n != 1 {
+			t.Fatalf("%d recovery alerts: %v", n, f.alerts.all())
+		}
+	})
 }

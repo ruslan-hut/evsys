@@ -25,6 +25,13 @@ type SitePowerJournal interface {
 	SaveSitePowerDecision(decision *entity.SitePowerDecision) error
 }
 
+// SiteAlerter delivers site power alerts to the operators: the system handler
+// passes them to the event listeners (Telegram, webhooks) as Alert events.
+// One alert per change of state, and one when the state is over.
+type SiteAlerter interface {
+	SiteAlert(locationId, text string)
+}
+
 type siteFetcher interface {
 	fetch(ctx context.Context) (*SiteReading, error)
 }
@@ -44,6 +51,10 @@ type siteController struct {
 	fetchErr   error
 	gate       dischargeGate
 	outside    outsideTracker
+	// gateAlerted: a "discharge not allowed" alert went out, so its release
+	// is worth one too. The flag starts set without an alert, and its first
+	// release after a restart is not news.
+	gateAlerted bool
 
 	// The rest is only touched by rebalanceSite, under the balancer lock.
 	lastChange   map[int]time.Time // transaction id -> last limit sent
@@ -93,7 +104,7 @@ func validateSitePower(c config.SitePower) error {
 // starts polling gok-cs for them. Locations with enabled false, or with an
 // incomplete configuration, stay on the fixed slots. Call once, before the
 // balancer gets its first session event.
-func (lb *LoadBalancer) EnableSitePower(configs []config.SitePower, meter SessionMeter) {
+func (lb *LoadBalancer) EnableSitePower(configs []config.SitePower, meter SessionMeter, alerts SiteAlerter) {
 	for _, c := range configs {
 		if !c.Enabled {
 			continue
@@ -108,7 +119,7 @@ func (lb *LoadBalancer) EnableSitePower(configs []config.SitePower, meter Sessio
 		}
 		params := SiteParamsFrom(c)
 		site := newSiteController(c.LocationId, params, newGokClient(c.GokUrl, c.GokToken, c.AgentId, c.Battery), time.Now)
-		lb.addSite(site, meter)
+		lb.addSite(site, meter, alerts)
 		lb.log.FeatureEvent(siteFeatureName, c.LocationId, fmt.Sprintf(
 			"dynamic site limit enabled: grid %.0f kW, margin %.0f kW, SoC floor %.0f %%, horizon %.1f h, %d-%d A",
 			params.GridLimitKw, params.MarginKw, params.SocFloor, params.HorizonH, params.MinAmps, params.MaxAmps))
@@ -116,7 +127,7 @@ func (lb *LoadBalancer) EnableSitePower(configs []config.SitePower, meter Sessio
 	}
 }
 
-func (lb *LoadBalancer) addSite(site *siteController, meter SessionMeter) {
+func (lb *LoadBalancer) addSite(site *siteController, meter SessionMeter, alerts SiteAlerter) {
 	lb.mutex.Lock()
 	defer lb.mutex.Unlock()
 	if lb.sites == nil {
@@ -127,6 +138,7 @@ func (lb *LoadBalancer) addSite(site *siteController, meter SessionMeter) {
 	}
 	lb.sites[site.locationId] = site
 	lb.meter = meter
+	lb.alerts = alerts
 }
 
 // StopSitePower ends the poll and recalculation loops.
@@ -174,8 +186,41 @@ func (lb *LoadBalancer) pollSite(site *siteController) {
 		lb.log.Debug(fmt.Sprintf("site power %s: %s", site.locationId, err))
 	}
 	if changed {
-		lb.log.Warn(fmt.Sprintf("site power %s: discharge %s (%s)", site.locationId, allowedText(!site.blocked()), reason))
+		blocked := site.blocked()
+		text := fmt.Sprintf("discharge %s (%s)", allowedText(!blocked), reason)
+		lb.log.Warn(fmt.Sprintf("site power %s: %s", site.locationId, text))
+		if site.takeGateAlert(blocked) {
+			if blocked {
+				lb.siteAlert(site.locationId, "Battery discharge NOT allowed: "+reason+
+					". Budget without the battery; sessions limited")
+			} else {
+				lb.siteAlert(site.locationId, "Restored: battery discharging again, discharge counted")
+			}
+		}
 		lb.rebalanceSiteById(site, "discharge flag: "+reason)
+	}
+}
+
+// takeGateAlert reports whether a change of the flag is to be alerted: every
+// block, and a release only of a block that was alerted.
+func (s *siteController) takeGateAlert(blocked bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if blocked {
+		s.gateAlerted = true
+		return true
+	}
+	if s.gateAlerted {
+		s.gateAlerted = false
+		return true
+	}
+	return false
+}
+
+// siteAlert goes to the operators; the feature log already has the details.
+func (lb *LoadBalancer) siteAlert(locationId, text string) {
+	if lb.alerts != nil {
+		lb.alerts.SiteAlert(locationId, "Site power: "+text)
 	}
 }
 
@@ -321,13 +366,19 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 				reason = fmt.Sprintf("frame from %s", reading.MeasuredAt.UTC().Format(time.RFC3339))
 			}
 			lb.log.Warn(fmt.Sprintf("site power %s: SAFE MODE, %s", site.locationId, reason))
+			lb.siteAlert(site.locationId, fmt.Sprintf(
+				"SAFE MODE, no fresh site data (%s). Budget %.0f kW without PV and battery", reason, budget.Kw))
 		} else if site.lastMode == ModeSafe {
 			lb.log.Warn(fmt.Sprintf("site power %s: site data back, %s mode", site.locationId, budget.Mode))
+			lb.siteAlert(site.locationId, "Restored: site data back, safe mode over")
 		}
 	}
 
 	if len(sessions) == 0 {
 		site.lastMode = budget.Mode
+		if site.lastBelowMin {
+			lb.siteAlert(site.locationId, "Restored: no sessions, budget shortage over")
+		}
 		site.lastBelowMin = false
 		return
 	}
@@ -411,8 +462,13 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 	}
 
 	if belowMin && !site.lastBelowMin {
-		lb.log.Warn(fmt.Sprintf("site power %s: budget %.1f kW below the minimum for %d sessions; all at %d A, the grid limit may be exceeded",
-			site.locationId, budget.Kw, len(sessions), p.MinAmps))
+		text := fmt.Sprintf("budget %.1f kW below the minimum for %d sessions; all at %d A, the grid limit may be exceeded",
+			budget.Kw, len(sessions), p.MinAmps)
+		lb.log.Warn(fmt.Sprintf("site power %s: %s", site.locationId, text))
+		lb.siteAlert(site.locationId, "Budget below the minimum: "+text)
+	} else if !belowMin && site.lastBelowMin {
+		lb.log.Warn(fmt.Sprintf("site power %s: budget %.1f kW covers the minimum again", site.locationId, budget.Kw))
+		lb.siteAlert(site.locationId, fmt.Sprintf("Restored: budget %.1f kW covers the minimum for %d sessions", budget.Kw, len(sessions)))
 	}
 	journal := changes > 0 || budget.Mode != site.lastMode || belowMin != site.lastBelowMin ||
 		strings.HasPrefix(trigger, "discharge flag")

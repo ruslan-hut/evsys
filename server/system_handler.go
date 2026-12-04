@@ -2110,3 +2110,15 @@ func (h *SystemHandler) SessionPower(transactionId int) (watts int, at time.Time
 	}
 	return meter.PowerRate, meter.Time, true
 }
+
+// SiteAlert passes a dynamic site limit alert (power.SiteAlerter) to the event
+// listeners as an Alert, the same way charge point alerts reach Telegram and
+// the webhooks. The location stands where a charge point id usually does.
+func (h *SystemHandler) SiteAlert(locationId, text string) {
+	go h.notifyEventListeners(internal.Alert, &internal.EventMessage{
+		ChargePointId: locationId,
+		LocationId:    locationId,
+		Time:          time.Now(),
+		Info:          text,
+	})
+}

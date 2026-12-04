@@ -626,7 +626,7 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 		return cs, err
 	}
 	// after OnStart, so the session readings the dynamic limit shares by are loaded
-	balancer.EnableSitePower(conf.SitePower, systemHandler)
+	balancer.EnableSitePower(conf.SitePower, systemHandler, systemHandler)
 
 	cs.SetCoreHandler(systemHandler)
 	cs.SetFirmwareHandler(systemHandler)

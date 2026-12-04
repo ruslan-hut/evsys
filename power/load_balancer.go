@@ -57,6 +57,7 @@ type LoadBalancer struct {
 	// location; every other location keeps the fixed slots.
 	sites     map[string]*siteController
 	meter     SessionMeter
+	alerts    SiteAlerter
 	stopSites chan struct{}
 }
 
