@@ -471,6 +471,56 @@ func TestSitePowerDischargeNotAllowed(t *testing.T) {
 	}
 }
 
+// P-162, night TOU: the logger charges the battery from the grid at 60 kW while
+// 1 kW of the site is not the sessions. One session gets 95 - 1 - 60 = 34 kW,
+// 49 A; without the deduction it would get 94 kW, 135 A, and the import would
+// reach ~155 kW.
+func TestSitePowerNightGridCharge(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	night := func(sessionKw float64) SiteReading {
+		load := 1000 + sessionKw*1000
+		return SiteReading{Soc: 40, BatteryW: -60000, PvW: 0, LoadW: load, GridImportW: load + 60000}
+	}
+	// no sessions yet: the 1 kW outside load is learned once the set settles
+	f.reading(night(0))
+	f.lb.rebalanceSiteById(f.site, "timer")
+	f.clock.advance(30 * time.Second)
+	f.reading(night(0))
+	f.lb.rebalanceSiteById(f.site, "timer")
+	if !f.site.blocked() {
+		t.Fatal("discharge counted while charging from the grid")
+	}
+
+	f.connectors[0].CurrentTransactionId = 6200
+	f.lb.CheckPowerLimit("chp1")
+	if got := lastLimit(f.server, 6200); got != 49 {
+		t.Fatalf("limit %d A, want 49 A (34 kW)", got)
+	}
+
+	// the session takes its 34 kW: nothing changes
+	f.clock.advance(30 * time.Second)
+	f.meter.set(6200, 33957, f.clock.now())
+	f.reading(night(33.957))
+	f.lb.rebalanceSiteById(f.site, "timer")
+	if got := lastLimit(f.server, 6200); got != 49 {
+		t.Fatalf("limit %d A after the reading, want 49 A", got)
+	}
+
+	var d *entity.SitePowerDecision
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if j := f.repo.journaled(); len(j) > 0 {
+			d = j[len(j)-1]
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if d == nil || !near(d.GridChargeKw, 60, 1e-6) || !near(d.BudgetKw, 34, 1e-6) || d.Mode != ModeNormal {
+		t.Fatalf("journal entry %+v", d)
+	}
+	f.log.waitForEvent(t, "grid charge 60.0")
+}
+
 // The timer drives polling and recalculation without any session event.
 func TestSitePowerLoop(t *testing.T) {
 	f := newSiteFixture(t, 1)
