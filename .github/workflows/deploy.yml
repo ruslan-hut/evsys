@@ -35,6 +35,7 @@ jobs:
           sed -i 's|${TELEGRAM_INVITE_CODE}|'"$TELEGRAM_INVITE_CODE"'|g' evsys.yml
           sed -i 's|${OCPI_URL}|'"$OCPI_URL"'|g' evsys.yml
           sed -i 's|${OCPI_TOKEN}|'"$OCPI_TOKEN"'|g' evsys.yml
+          sed -i 's|${SITE_POWER_GOK_TOKEN}|'"$SITE_POWER_GOK_TOKEN"'|g' evsys.yml
         env:
           TIME_ZONE: ${{ vars.TIME_ZONE }}
           PORT: ${{ vars.PORT }}
@@ -55,6 +56,7 @@ jobs:
           TELEGRAM_INVITE_CODE: ${{ secrets.TELEGRAM_INVITE_CODE }}
           OCPI_URL: ${{ vars.OCPI_URL }}
           OCPI_TOKEN: ${{ secrets.OCPI_TOKEN }}
+          SITE_POWER_GOK_TOKEN: ${{ secrets.SITE_POWER_GOK_TOKEN }}
 
       - name: Copy Configuration to Server
         uses: appleboy/scp-action@master
