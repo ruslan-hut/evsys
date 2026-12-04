@@ -54,3 +54,27 @@ telegram:
   enabled: false
   telegram_api_key: YOUR_TELEGRAM_API_KEY
   telegram_invite_code: ""
+# Dynamic site limit (P-146): per location, off unless enabled. The balancer polls
+# gok-cs GET <gok_url>/api/site-power every poll_s and shares grid_limit_kw - margin_kw
+# + PV + available battery discharge - uncontrolled load between the sessions.
+# Without fresh data it falls back to a safe budget (no PV, no discharge, >= 5 kW
+# outside load). Locations not listed keep the fixed slots 160/155/150/85 A.
+# Zero numeric fields take the defaults shown.
+site_power:
+  - location_id: LOCATION_ID
+    enabled: false
+    gok_url: https://gok-cs.example
+    gok_token: GOK_TOKEN
+    agent_id: AGENT_ID
+    battery: ess
+    grid_limit_kw: 99
+    margin_kw: 4
+    soc_floor: 8
+    horizon_min: 60
+    capacity_kwh: 430
+    max_discharge_kw: 280
+    kw_per_amp: 0.693
+    min_amps: 10
+    max_amps: 150
+    interval_s: 30
+    poll_s: 10

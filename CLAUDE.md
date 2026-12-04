@@ -354,6 +354,16 @@ When adding new OCPP features:
   the figure filled in ran its chargers unlimited. `default_power_limit` is the
   exception that *is* acted on: it sets the TxDefaultProfile installed at boot
 - Algorithm: fixed power slots (`powerSlots` in `power/load_balancer.go`) assigned highest-first, one active connector per slot; connectors beyond the last slot get `baseLimit`. A session keeps its limit until it stops; freed slots go to new sessions only. The slots are constants, not derived from any configured limit
+- Dynamic site limit (`site_power` in config, per location, off by default; P-146):
+  for a listed and enabled location `CheckPowerLimit` hands over to
+  `rebalanceSite` (`power/site_controller.go`) instead of the slots. It polls
+  gok-cs `/api/site-power`, computes the budget and shares it between sessions
+  (`power/site_power.go`, pure functions mirroring wb
+  `projects/elp-energy/replay/replay.py`), re-runs every `interval_s` as well as
+  on session events, and changes limits of running sessions: down at once, up
+  after 2 min and by 10 A. No fresh data means the safe budget. Decisions go to
+  the feature log and the `site_power_log` collection. Session power comes from
+  `SystemHandler.SessionPower` (lastMeter, guarded by `meterMux`)
 - Updates sent via `SetChargingProfile` OCPP command
 - A limit is not in force until the charge point accepts it. `current_power_limit`
   is written when the request is queued; the answer lands later in

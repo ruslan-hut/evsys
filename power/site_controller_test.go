@@ -1,0 +1,463 @@
+package power
+
+import (
+	"context"
+	"encoding/json"
+	"evsys/entity"
+	"evsys/internal/config"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testToken = "test-token"
+
+// fakeGok is a stand-in for gok-cs GET /api/site-power.
+type fakeGok struct {
+	mutex   sync.Mutex
+	reading SiteReading
+	status  int
+	calls   int
+	lastReq *http.Request
+	srv     *httptest.Server
+}
+
+func newFakeGok(t *testing.T) *fakeGok {
+	g := &fakeGok{status: http.StatusOK}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mutex.Lock()
+		defer g.mutex.Unlock()
+		g.calls++
+		g.lastReq = r.Clone(context.Background())
+		if r.URL.Path != "/api/site-power" || r.Header.Get("Authorization") != "Token "+testToken {
+			http.NotFound(w, r)
+			return
+		}
+		if g.status != http.StatusOK {
+			w.WriteHeader(g.status)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(g.reading)
+	}))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *fakeGok) set(r SiteReading) {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	g.reading = r
+	g.status = http.StatusOK
+}
+
+func (g *fakeGok) fail(status int) {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	g.status = status
+}
+
+func (g *fakeGok) requests() int {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	return g.calls
+}
+
+type fakeClock struct {
+	mutex sync.Mutex
+	t     time.Time
+}
+
+func (c *fakeClock) now() time.Time {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.t = c.t.Add(d)
+}
+
+type fakeMeter struct {
+	mutex sync.Mutex
+	power map[int]int
+	at    map[int]time.Time
+}
+
+func (m *fakeMeter) set(tx, watts int, at time.Time) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if m.power == nil {
+		m.power, m.at = map[int]int{}, map[int]time.Time{}
+	}
+	m.power[tx], m.at[tx] = watts, at
+}
+
+func (m *fakeMeter) SessionPower(tx int) (int, time.Time, bool) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	w, ok := m.power[tx]
+	return w, m.at[tx], ok
+}
+
+// warnLog captures warnings (the alerts) next to the feature events.
+type warnLog struct {
+	stubLog
+	wmutex sync.Mutex
+	warns  []string
+}
+
+func (w *warnLog) Warn(text string) {
+	w.wmutex.Lock()
+	defer w.wmutex.Unlock()
+	w.warns = append(w.warns, text)
+}
+
+func (w *warnLog) hasWarn(sub string) bool {
+	w.wmutex.Lock()
+	defer w.wmutex.Unlock()
+	for _, s := range w.warns {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+type journalRepo struct {
+	stubRepo
+	jmutex    sync.Mutex
+	decisions []*entity.SitePowerDecision
+}
+
+func (j *journalRepo) SaveSitePowerDecision(d *entity.SitePowerDecision) error {
+	j.jmutex.Lock()
+	defer j.jmutex.Unlock()
+	j.decisions = append(j.decisions, d)
+	return nil
+}
+
+func (j *journalRepo) journaled() []*entity.SitePowerDecision {
+	j.jmutex.Lock()
+	defer j.jmutex.Unlock()
+	return append([]*entity.SitePowerDecision{}, j.decisions...)
+}
+
+type siteFixture struct {
+	lb         *LoadBalancer
+	site       *siteController
+	connectors []*entity.Connector
+	server     *stubServer
+	repo       *journalRepo
+	log        *warnLog
+	gok        *fakeGok
+	clock      *fakeClock
+	meter      *fakeMeter
+}
+
+func newSiteFixture(t *testing.T, connectorCount int) *siteFixture {
+	connectors := make([]*entity.Connector, connectorCount)
+	for i := range connectors {
+		connectors[i] = entity.NewConnector(i+1, "chp1")
+	}
+	chp := &entity.ChargePoint{Id: "chp1", LocationId: "loc1", SmartCharging: true, Connectors: connectors}
+	location := &entity.Location{Id: "loc1", Evses: []*entity.ChargePoint{chp}}
+	repo := &journalRepo{stubRepo: stubRepo{chargePoint: chp, location: location}}
+	server := &stubServer{}
+	log := &warnLog{}
+	lb := NewLoadBalancer(repo, server, log)
+	gok := newFakeGok(t)
+	clock := &fakeClock{t: time.Date(2026, 11, 29, 16, 45, 0, 0, time.UTC)}
+	meter := &fakeMeter{}
+	site := newSiteController("loc1", DefaultSiteParams(),
+		newGokClient(gok.srv.URL, testToken, "agent", "ess"), clock.now)
+	lb.addSite(site, meter)
+	t.Cleanup(lb.StopSitePower)
+	return &siteFixture{lb, site, connectors, server, repo, log, gok, clock, meter}
+}
+
+// reading returns a fresh frame measured now.
+func (f *siteFixture) reading(r SiteReading) {
+	r.MeasuredAt = f.clock.now()
+	r.Fresh = true
+	f.gok.set(r)
+	f.lb.pollSite(f.site)
+}
+
+// gateOpen feeds a minute of battery discharge so the discharge counts.
+func (f *siteFixture) gateOpen(soc float64) {
+	for i := 0; i < 7; i++ {
+		f.reading(SiteReading{Soc: soc, BatteryW: 20000, LoadW: 20000})
+		f.clock.advance(10 * time.Second)
+	}
+}
+
+func lastLimit(server *stubServer, tx int) int {
+	limits := txProfileLimits(server, tx)
+	if len(limits) == 0 {
+		return 0
+	}
+	return limits[len(limits)-1]
+}
+
+func TestGokClient(t *testing.T) {
+	g := newFakeGok(t)
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	g.set(SiteReading{Soc: 42.5, DischargeableWh: 40470, BatteryW: 12000, PvW: 3000, GridImportW: -500,
+		LoadW: 14500, MeasuredAt: at, Fresh: true, QuarterStart: at, GridImportQuarterWh: 120, QuarterCoverage: 0.9})
+
+	c := newGokClient(g.srv.URL+"/", testToken, "0ccc42b67c3cd0a4", "ess")
+	r, err := c.fetch(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Soc != 42.5 || r.BatteryW != 12000 || r.GridImportW != -500 || !r.MeasuredAt.Equal(at) || !r.Fresh ||
+		r.QuarterCoverage != 0.9 || r.GridImportQuarterWh != 120 || r.DischargeableWh != 40470 {
+		t.Fatalf("decoded %+v", r)
+	}
+	q := g.lastReq.URL.Query()
+	if q.Get("agent_id") != "0ccc42b67c3cd0a4" || q.Get("battery") != "ess" {
+		t.Fatalf("query %s", g.lastReq.URL.RawQuery)
+	}
+
+	if _, err := newGokClient(g.srv.URL, "wrong", "a", "ess").fetch(context.Background()); err == nil {
+		t.Fatal("wrong token accepted")
+	}
+	g.fail(http.StatusInternalServerError)
+	if _, err := c.fetch(context.Background()); err == nil {
+		t.Fatal("status 500 accepted")
+	}
+	g.set(SiteReading{Soc: 1}) // no measured_at
+	if _, err := c.fetch(context.Background()); err == nil {
+		t.Fatal("answer without measured_at accepted")
+	}
+}
+
+// With the feature off - not configured, disabled, or enabled for another
+// location - the slots are assigned exactly as before.
+func TestSitePowerOffKeepsSlots(t *testing.T) {
+	gok := newFakeGok(t)
+	configs := map[string][]config.SitePower{
+		"not configured":   nil,
+		"disabled":         {{LocationId: "loc1", Enabled: false, GokUrl: gok.srv.URL, GokToken: testToken, AgentId: "a"}},
+		"another location": {{LocationId: "other", Enabled: true, GokUrl: gok.srv.URL, GokToken: testToken, AgentId: "a"}},
+		"incomplete":       {{LocationId: "loc1", Enabled: true, GokUrl: gok.srv.URL}},
+	}
+	for name, conf := range configs {
+		t.Run(name, func(t *testing.T) {
+			lb, connectors := newTestBalancer(5)
+			lb.EnableSitePower(conf, &fakeMeter{})
+			defer lb.StopSitePower()
+			if lb.sites["loc1"] != nil {
+				t.Fatal("loc1 under the dynamic limit")
+			}
+			want := append(append([]int{}, powerSlots...), baseLimit, baseLimit)
+			for i, w := range want {
+				connectors[i].CurrentTransactionId = i
+				lb.CheckPowerLimit("chp1")
+				if got := connectors[i].CurrentPowerLimit; got != w {
+					t.Fatalf("connector %d: %d A, want %d A", i+1, got, w)
+				}
+			}
+		})
+	}
+}
+
+// 29.11 16:45Z end to end: the session starts while its power is unknown and
+// gets the whole budget; once its reading explains 101 of the 136 kW the site
+// draws, the remaining 35 kW is uncontrolled load and the session goes down to
+// 86 A (~60 kW) at once.
+func TestSitePower2911EndToEnd(t *testing.T) {
+	f := newSiteFixture(t, 2)
+	at2911 := SiteReading{Soc: 5, PvW: 0, LoadW: 136000, GridImportW: 136000, BatteryW: 0}
+	f.reading(at2911)
+
+	f.connectors[0].CurrentTransactionId = 5432
+	f.lb.CheckPowerLimit("chp1")
+	if got := lastLimit(f.server, 5432); got != 137 { // 95 kW, nothing known about the outside load yet
+		t.Fatalf("first limit %d A, want 137 A", got)
+	}
+
+	f.clock.advance(30 * time.Second)
+	f.meter.set(5432, 101000, f.clock.now())
+	f.reading(at2911)
+	f.lb.rebalanceSiteById(f.site, "timer")
+	if got := lastLimit(f.server, 5432); got != 86 {
+		t.Fatalf("limit %d A, want 86 A (~60 kW)", got)
+	}
+	if got := f.repo.txLimits[5432]; got != 86 {
+		t.Fatalf("transaction recorded %d A", got)
+	}
+	// journal: normal mode, 35 kW outside, 60 kW budget
+	var d *entity.SitePowerDecision
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if j := f.repo.journaled(); len(j) > 0 && j[len(j)-1].BudgetKw < 61 {
+			d = j[len(j)-1]
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if d == nil || d.Mode != ModeNormal || !near(d.OutsideKw, 35, 1e-6) || !near(d.BudgetKw, 60, 1e-6) ||
+		len(d.Sessions) != 1 || d.Sessions[0].Amps != 86 || !d.Sessions[0].Changed {
+		t.Fatalf("journal entry %+v", d)
+	}
+}
+
+func TestSitePowerSafeMode(t *testing.T) {
+	f := newSiteFixture(t, 2)
+	f.gok.fail(http.StatusServiceUnavailable)
+	f.lb.pollSite(f.site)
+
+	f.connectors[0].CurrentTransactionId = 1
+	f.lb.CheckPowerLimit("chp1")
+	if got := lastLimit(f.server, 1); got != 129 {
+		t.Fatalf("one session in safe mode: %d A, want 129 A", got)
+	}
+	if !f.log.hasWarn("SAFE MODE") {
+		t.Fatal("safe mode not alerted")
+	}
+	f.connectors[1].CurrentTransactionId = 2
+	f.lb.CheckPowerLimit("chp1")
+	if a, b := lastLimit(f.server, 1), lastLimit(f.server, 2); a != 64 || b != 64 {
+		t.Fatalf("two sessions in safe mode: %d/%d A, want 64/64 A", a, b)
+	}
+
+	// a stale frame is no better than none
+	f.gok.set(SiteReading{Soc: 90, PvW: 80000, MeasuredAt: f.clock.now().Add(-2 * time.Minute), Fresh: true})
+	f.lb.pollSite(f.site)
+	f.clock.advance(3 * time.Minute)
+	f.lb.rebalanceSiteById(f.site, "timer")
+	if a := lastLimit(f.server, 1); a != 64 {
+		t.Fatalf("stale frame raised the limit to %d A", a)
+	}
+}
+
+func TestSitePowerBelowMinimum(t *testing.T) {
+	f := newSiteFixture(t, 3)
+	// empty battery, 93 kW of uncontrolled load: 2 kW for three sessions
+	f.reading(SiteReading{Soc: 5, LoadW: 93000, GridImportW: 93000})
+	for i := range f.connectors {
+		f.connectors[i].CurrentTransactionId = 10 + i
+		f.meter.set(10+i, 0, f.clock.now())
+	}
+	f.lb.rebalanceSiteById(f.site, "timer") // sessions just started: load not yet attributed
+	f.clock.advance(30 * time.Second)
+	for i := range f.connectors {
+		f.meter.set(10+i, 0, f.clock.now())
+	}
+	f.reading(SiteReading{Soc: 5, LoadW: 93000, GridImportW: 93000})
+	f.lb.rebalanceSiteById(f.site, "timer")
+	for i := range f.connectors {
+		if got := lastLimit(f.server, 10+i); got != 10 {
+			t.Fatalf("session %d: %d A, want the minimum 10 A", i, got)
+		}
+	}
+	if !f.log.hasWarn("below the minimum") {
+		t.Fatal("not alerted")
+	}
+}
+
+// Down at once, up only after 2 minutes and by at least 10 A. The car draws
+// 100 kW throughout, so it is always held by its limit; 1 kW is outside load.
+func TestSitePowerHysteresis(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	f.gateOpen(30)
+	f.connectors[0].CurrentTransactionId = 7
+	step := func(advance time.Duration, soc, pvKw float64) int {
+		f.clock.advance(advance)
+		f.meter.set(7, 100000, f.clock.now())
+		f.reading(SiteReading{Soc: soc, PvW: pvKw * 1000, LoadW: 101000, GridImportW: 101000 - pvKw*1000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+		return lastLimit(f.server, 7)
+	}
+	if got := step(0, 30, 0); got != 150 { // 95 + 94.6 discharge
+		t.Fatalf("start: %d A, want 150 A", got)
+	}
+	// the battery reaches the floor: 94 kW, down at once
+	if got := step(30*time.Second, 8, 0); got != 135 {
+		t.Fatalf("down: %d A, want 135 A", got)
+	}
+	// PV 40 kW 30 s later: 134 kW would allow 150 A, but not yet
+	if got := step(30*time.Second, 8, 40); got != 135 {
+		t.Fatalf("raised within 2 minutes: %d A", got)
+	}
+	// 2 minutes after the last change: up
+	if got := step(2*time.Minute, 8, 40); got != 150 {
+		t.Fatalf("not raised after 2 minutes: %d A", got)
+	}
+	// PV 9 kW: 103 kW, 148 A - less than 5 A down, ignored
+	sent := len(txProfileLimits(f.server, 7))
+	if got := step(30*time.Second, 8, 9); got != 150 || len(txProfileLimits(f.server, 7)) != sent {
+		t.Fatalf("small drop sent: %v", txProfileLimits(f.server, 7))
+	}
+	// PV 7 kW: 101 kW, 145 A - 5 A down, sent at once
+	if got := step(10*time.Second, 8, 7); got != 145 {
+		t.Fatalf("5 A drop: %d A, want 145 A", got)
+	}
+	// up by less than 10 A after 2 minutes: ignored
+	if got := step(3*time.Minute, 8, 9); got != 145 {
+		t.Fatalf("3 A rise sent: %d A", got)
+	}
+}
+
+// 12-02…12-04: SoC 98 % and the battery does not discharge. Two fast sessions
+// get 150 A each while the discharge is counted; a minute of import without
+// discharge drops it, and both go down at once to share 94 kW.
+func TestSitePowerDischargeNotAllowed(t *testing.T) {
+	f := newSiteFixture(t, 2)
+	f.gateOpen(98)
+	frame := SiteReading{Soc: 98, LoadW: 201000, GridImportW: 201000}
+	f.connectors[0].CurrentTransactionId = 5443
+	f.connectors[1].CurrentTransactionId = 5444
+	f.meter.set(5443, 100000, f.clock.now())
+	f.meter.set(5444, 100000, f.clock.now())
+	f.reading(frame)
+	f.lb.CheckPowerLimit("chp1")
+	if a, b := lastLimit(f.server, 5443), lastLimit(f.server, 5444); a != 150 || b != 150 {
+		t.Fatalf("start: %d/%d A, want 150/150 A", a, b)
+	}
+	for i := 0; i < 6; i++ {
+		f.clock.advance(10 * time.Second)
+		f.meter.set(5443, 100000, f.clock.now())
+		f.meter.set(5444, 100000, f.clock.now())
+		f.reading(frame)
+	}
+	if !f.site.blocked() {
+		t.Fatal("discharge still counted after 60 s of import without discharge")
+	}
+	if !f.log.hasWarn("discharge NOT allowed") {
+		t.Fatal("flag change not alerted")
+	}
+	if a, b := lastLimit(f.server, 5443), lastLimit(f.server, 5444); a != 67 || b != 67 {
+		t.Fatalf("after the flag: %d/%d A, want 67/67 A (47 kW each)", a, b)
+	}
+}
+
+// The timer drives polling and recalculation without any session event.
+func TestSitePowerLoop(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	f.site.params.Poll = 5 * time.Millisecond
+	f.site.params.Interval = 10 * time.Millisecond
+	f.site.now = time.Now
+	f.gok.set(SiteReading{Soc: 5, LoadW: 1000, MeasuredAt: time.Now(), Fresh: true})
+	f.connectors[0].CurrentTransactionId = 3
+	f.connectors[0].CurrentPowerLimit = 160 // a slot from before the switch
+	go f.lb.runSite(f.site)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if lastLimit(f.server, 3) == 137 && f.gok.requests() >= 2 {
+			break
+		}
+		f.gok.set(SiteReading{Soc: 5, LoadW: 1000, MeasuredAt: time.Now(), Fresh: true})
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.lb.StopSitePower()
+	if got := lastLimit(f.server, 3); got != 137 {
+		t.Fatalf("timer did not lower the slot: %d A", got)
+	}
+}
