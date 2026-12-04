@@ -552,6 +552,11 @@ func (b *TgBot) OnAuthorize(event *internal.EventMessage) {
 }
 
 func (b *TgBot) OnAlert(event *internal.EventMessage) {
+	// online/offline changes are not sent to Telegram (owner, 2026-12-04);
+	// /status still shows them on request
+	if event.Kind == internal.KindOnlineStatus {
+		return
+	}
 	msg := fmt.Sprintf("*%v*:", event.ChargePointId)
 	if event.ConnectorId > 0 {
 		msg += fmt.Sprintf(" Connector: %v", event.ConnectorId)

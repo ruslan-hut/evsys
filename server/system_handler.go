@@ -1524,6 +1524,7 @@ func (h *SystemHandler) OnOnlineStatusChanged(id string, isOnline bool) {
 			ChargePointId: id,
 			Time:          h.getTime(),
 			Info:          info,
+			Kind:          internal.KindOnlineStatus,
 		}
 		go h.notifyEventListeners(internal.Alert, eventMessage)
 
