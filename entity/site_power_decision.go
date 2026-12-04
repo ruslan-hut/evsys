@@ -29,6 +29,7 @@ type SitePowerDecision struct {
 	DischargeKw      float64 `json:"discharge_kw" bson:"discharge_kw"`
 	OutsideKw        float64 `json:"outside_kw" bson:"outside_kw"`
 	ManagedKw        float64 `json:"managed_kw" bson:"managed_kw"`
+	GridChargeKw     float64 `json:"grid_charge_kw" bson:"grid_charge_kw"` // battery charge from the grid, taken off the budget (P-162)
 	CorrectionKw     float64 `json:"correction_kw" bson:"correction_kw"`
 	BudgetKw         float64 `json:"budget_kw" bson:"budget_kw"`
 	BelowMinimum     bool    `json:"below_minimum" bson:"below_minimum"`

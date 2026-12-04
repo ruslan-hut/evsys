@@ -401,6 +401,7 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 		DischargeKw:      budget.DischargeKw,
 		OutsideKw:        budget.OutsideKw,
 		ManagedKw:        managedKw,
+		GridChargeKw:     budget.GridChargeKw,
 		CorrectionKw:     budget.CorrectionKw,
 		BudgetKw:         budget.Kw,
 		PvKw:             budget.PvKw,
@@ -489,9 +490,9 @@ func (lb *LoadBalancer) journal(d *entity.SitePowerDecision) {
 		parts = append(parts, fmt.Sprintf("%s/%d %.1fkW→%dA%s", s.ChargePointId, s.ConnectorId, s.PowerKw, s.Amps, mark))
 	}
 	lb.log.FeatureEvent(siteFeatureName, d.LocationId, fmt.Sprintf(
-		"%s [%s]: SoC %.1f%% PV %.1f import %.1f outside %.1f discharge %.1f%s correction %.1f -> budget %.1f kW; %s",
+		"%s [%s]: SoC %.1f%% PV %.1f import %.1f outside %.1f discharge %.1f%s grid charge %.1f correction %.1f -> budget %.1f kW; %s",
 		d.Mode, d.Trigger, d.Soc, d.PvKw, d.ImportKw, d.OutsideKw, d.DischargeKw, blockedMark(d.DischargeBlocked),
-		d.CorrectionKw, d.BudgetKw, strings.Join(parts, ", ")))
+		d.GridChargeKw, d.CorrectionKw, d.BudgetKw, strings.Join(parts, ", ")))
 	if j, ok := lb.database.(SitePowerJournal); ok {
 		go func() {
 			if err := j.SaveSitePowerDecision(d); err != nil {

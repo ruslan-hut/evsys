@@ -194,12 +194,22 @@ type Budget struct {
 	PvKw         float64
 	DischargeKw  float64
 	OutsideKw    float64
+	GridChargeKw float64 // battery charge from the grid, taken off (P-162)
 	CorrectionKw float64
 }
 
-// computeBudget: target + PV + available discharge − uncontrolled load,
-// target = grid limit − margin; less a correction when the import of the
-// current 15-minute window is heading over the grid limit.
+// gridChargeKw is the battery's charge the PV does not cover, so the grid
+// does: the logger charges it at night under the TOU schedule (P-147), and
+// that power is not in load_w. Charge from PV surplus is not counted: in
+// self-consumption the logger gives that surplus to the load first.
+func gridChargeKw(r *SiteReading) float64 {
+	return math.Max(0, (-r.BatteryW-r.PvW)/1000)
+}
+
+// computeBudget: target + PV + available discharge − uncontrolled load −
+// grid charge of the battery, target = grid limit − margin; less a correction
+// when the import of the current 15-minute window is heading over the grid
+// limit.
 func computeBudget(in BudgetInput, p SiteParams) Budget {
 	target := p.GridLimitKw - p.MarginKw
 	if !in.Usable || in.Reading == nil {
@@ -207,11 +217,12 @@ func computeBudget(in BudgetInput, p SiteParams) Budget {
 		return Budget{Mode: ModeSafe, Kw: target - outside, OutsideKw: outside}
 	}
 	r := in.Reading
-	b := Budget{Mode: ModeNormal, PvKw: math.Max(0, r.PvW/1000), OutsideKw: in.OutsideKw}
+	b := Budget{Mode: ModeNormal, PvKw: math.Max(0, r.PvW/1000), OutsideKw: in.OutsideKw,
+		GridChargeKw: gridChargeKw(r)}
 	if !in.DischargeBlocked {
 		b.DischargeKw = availableDischargeKw(r.Soc, p)
 	}
-	b.Kw = target + b.PvKw + b.DischargeKw - b.OutsideKw
+	b.Kw = target + b.PvKw + b.DischargeKw - b.OutsideKw - b.GridChargeKw
 	if cut := quarterCorrectionKw(r, p); cut > 0 {
 		b.CorrectionKw = cut
 		b.Kw -= cut

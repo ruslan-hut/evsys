@@ -134,6 +134,59 @@ func TestComputeBudget(t *testing.T) {
 	}
 }
 
+// P-162: the battery's charge from the grid is not in load_w and comes off the
+// budget; charge from PV surplus does not.
+func TestGridChargeDeducted(t *testing.T) {
+	p := DefaultSiteParams()
+	cases := []struct {
+		name     string
+		blocked  bool
+		r        SiteReading
+		outside  float64
+		deducted float64
+		kw       float64
+	}{
+		{
+			// TOU 00–07 CET: the logger charges at ~60 kW, the gate blocks discharge
+			name: "night TOU charge", blocked: true, outside: 1,
+			r:        SiteReading{Soc: 40, BatteryW: -60000, PvW: 0},
+			deducted: 60, kw: 95 - 1 - 60,
+		},
+		{
+			name: "day: charge from PV surplus", blocked: true,
+			r:        SiteReading{Soc: 40, BatteryW: -30000, PvW: 40000},
+			deducted: 0, kw: 95 + 40,
+		},
+		{
+			name: "PV covers part of the charge", blocked: true,
+			r:        SiteReading{Soc: 40, BatteryW: -60000, PvW: 10000},
+			deducted: 50, kw: 95 + 10 - 50,
+		},
+		{
+			name: "discharging", outside: 1,
+			r:        SiteReading{Soc: 8, BatteryW: 30000, PvW: 0},
+			deducted: 0, kw: 95 - 1,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.r
+			r.MeasuredAt, r.Fresh = t0, true
+			b := computeBudget(BudgetInput{Usable: true, DischargeBlocked: c.blocked, OutsideKw: c.outside, Reading: &r}, p)
+			if b.Mode != ModeNormal || !near(b.GridChargeKw, c.deducted, 1e-9) || !near(b.Kw, c.kw, 1e-9) {
+				t.Fatalf("got %+v, want grid charge %.1f kW and budget %.1f kW", b, c.deducted, c.kw)
+			}
+		})
+	}
+
+	t.Run("safe mode does not deduct", func(t *testing.T) {
+		b := computeBudget(BudgetInput{Reading: &SiteReading{BatteryW: -60000}}, p)
+		if b.Mode != ModeSafe || b.GridChargeKw != 0 || !near(b.Kw, 90, 1e-9) {
+			t.Fatalf("safe mode %+v", b)
+		}
+	})
+}
+
 // The case that started P-128: one session of ~101 kW at 160 A with an empty
 // battery and ~35 kW the sessions do not explain. The session is held to
 // ~60 kW, which keeps the import at ~95 kW instead of 136.6 kW.
