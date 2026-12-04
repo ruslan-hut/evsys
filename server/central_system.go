@@ -477,6 +477,10 @@ func (cs *CentralSystem) Stop() {
 		cs.telegramBot.Stop()
 	}
 
+	if balancer, ok := cs.powerManager.(*power.LoadBalancer); ok {
+		balancer.StopSitePower()
+	}
+
 	// Stop webhook dispatcher; pending deliveries stay in the outbox for the next start
 	if cs.webhookService != nil {
 		cs.webhookService.Stop()
@@ -608,7 +612,8 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	if database != nil {
 		powerRepo = database
 	}
-	cs.powerManager = power.NewLoadBalancer(powerRepo, wsServer, logService)
+	balancer := power.NewLoadBalancer(powerRepo, wsServer, logService)
+	cs.powerManager = balancer
 
 	trigger := NewTrigger(wsServer, logService)
 	systemHandler.SetTrigger(trigger)
@@ -620,6 +625,8 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	if err != nil {
 		return cs, err
 	}
+	// after OnStart, so the session readings the dynamic limit shares by are loaded
+	balancer.EnableSitePower(conf.SitePower, systemHandler, systemHandler)
 
 	cs.SetCoreHandler(systemHandler)
 	cs.SetFirmwareHandler(systemHandler)

@@ -842,3 +842,15 @@ func TestRejectedMarkupIsResentAndTheRestFollow(t *testing.T) {
 		t.Errorf("resent part has %d characters", n)
 	}
 }
+
+// A site power alert carries the location where a charge point alert carries the
+// charge point, and its text unchanged.
+func TestSitePowerAlertMessage(t *testing.T) {
+	bot := testBot(func(int64, string) {})
+	bot.OnAlert(&internal.EventMessage{ChargePointId: "ELP", LocationId: "ELP",
+		Info: "Site power: Restored: site data back, safe mode over"})
+	msg := <-bot.event
+	if !strings.HasPrefix(msg.Text, "*ELP*: `ALERT`\n") || !strings.Contains(msg.Text, "Restored: site data back") {
+		t.Fatalf("message %q", msg.Text)
+	}
+}

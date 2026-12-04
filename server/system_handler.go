@@ -140,6 +140,7 @@ type AuthService interface {
 type SystemHandler struct {
 	chargePoints    map[string]*ChargePointState
 	lastMeter       map[int]*entity.TransactionMeter
+	meterMux        sync.Mutex // guards lastMeter: written by each charge point's read goroutine, read by the load balancer
 	database        internal.Database
 	billing         BillingService
 	auth            AuthService
@@ -318,9 +319,11 @@ func (h *SystemHandler) OnStart() error {
 		// load last meter values from database; used to calculate power rate
 		meterValues, err := h.database.ReadLastMeterValues()
 		if meterValues != nil {
+			h.meterMux.Lock()
 			for _, mv := range meterValues {
 				h.lastMeter[mv.Id] = mv
 			}
+			h.meterMux.Unlock()
 		}
 
 		// load firmware status from database
@@ -788,7 +791,9 @@ func (h *SystemHandler) OnStopTransaction(chargePointId string, request *core.St
 
 	// removing all listeners and observers
 	h.trigger.Unregister <- request.TransactionId
+	h.meterMux.Lock()
 	delete(h.lastMeter, request.TransactionId)
+	h.meterMux.Unlock()
 
 	state, ok := h.getChargePoint(chargePointId)
 	if !ok {
@@ -1036,7 +1041,9 @@ func (h *SystemHandler) OnMeterValues(chargePointId string, request *core.MeterV
 					meter.ConsumedEnergy = consumedTotal
 				}
 
+				h.meterMux.Lock()
 				lastMeter, found := h.lastMeter[transaction.Id]
+				h.meterMux.Unlock()
 				if found {
 					consumed := meter.Value - lastMeter.Value
 					seconds := meter.Time.Sub(lastMeter.Time).Seconds()
@@ -1072,13 +1079,18 @@ func (h *SystemHandler) OnMeterValues(chargePointId string, request *core.MeterV
 		}
 
 		if meter.Value > 0 {
-			h.lastMeter[transaction.Id] = meter
-
 			// replace calculated values if received data from charger
 			if meter.PowerActive > 0 {
 				meter.PowerRate = meter.PowerActive
 				meter.PowerRateWh = float64(meter.PowerActive) / 1000
 			}
+
+			// A copy is kept: billing and the database go on working on meter,
+			// while the load balancer may read the stored one at any time.
+			stored := *meter
+			h.meterMux.Lock()
+			h.lastMeter[transaction.Id] = &stored
+			h.meterMux.Unlock()
 
 			counters.ObservePowerRate(chp.model.LocationId, chargePointId, connector.ID(), meter.PowerRateWh)
 
@@ -2083,4 +2095,30 @@ func (h *SystemHandler) authorizeIdTag(chargePointId, idTag string) types.Author
 	go h.notifyEventListeners(internal.Authorize, eventMessage)
 
 	return authStatus
+}
+
+// SessionPower is the last known power of a running session, in W, and the
+// time of the reading it comes from: the charger's Power.Active.Import when it
+// reports one, otherwise the rate computed from the energy register. ok is false
+// when the session has no reading yet.
+func (h *SystemHandler) SessionPower(transactionId int) (watts int, at time.Time, ok bool) {
+	h.meterMux.Lock()
+	defer h.meterMux.Unlock()
+	meter, found := h.lastMeter[transactionId]
+	if !found || meter == nil {
+		return 0, time.Time{}, false
+	}
+	return meter.PowerRate, meter.Time, true
+}
+
+// SiteAlert passes a dynamic site limit alert (power.SiteAlerter) to the event
+// listeners as an Alert, the same way charge point alerts reach Telegram and
+// the webhooks. The location stands where a charge point id usually does.
+func (h *SystemHandler) SiteAlert(locationId, text string) {
+	go h.notifyEventListeners(internal.Alert, &internal.EventMessage{
+		ChargePointId: locationId,
+		LocationId:    locationId,
+		Time:          time.Now(),
+		Info:          text,
+	})
 }

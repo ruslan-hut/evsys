@@ -33,6 +33,9 @@ const (
 
 	collectionWebhookSubscribers = "webhook_subscribers"
 	collectionWebhookOutbox      = "webhook_outbox"
+
+	// collectionSitePowerLog is the dynamic site limit's decision journal (P-146)
+	collectionSitePowerLog = "site_power_log"
 )
 
 type MongoDB struct {
@@ -103,6 +106,18 @@ func (m *MongoDB) WriteLogMessage(data Data) error {
 		return err
 	}
 	return nil
+}
+
+// SaveSitePowerDecision appends an entry to the dynamic site limit's decision journal.
+func (m *MongoDB) SaveSitePowerDecision(decision *entity.SitePowerDecision) error {
+	connection, err := m.connect()
+	if err != nil {
+		return err
+	}
+	defer m.disconnect(connection)
+	collection := connection.Database(m.database).Collection(collectionSitePowerLog)
+	_, err = collection.InsertOne(m.ctx, decision)
+	return err
 }
 
 func (m *MongoDB) ReadLog() (interface{}, error) {

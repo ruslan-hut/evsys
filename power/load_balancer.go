@@ -51,6 +51,14 @@ type LoadBalancer struct {
 	// no-response path without waiting out the real one.
 	profileTimeout time.Duration
 	mutex          sync.Mutex
+
+	// sites are the locations under the dynamic site limit (P-146), by
+	// location id. Empty unless EnableSitePower was called with an enabled
+	// location; every other location keeps the fixed slots.
+	sites     map[string]*siteController
+	meter     SessionMeter
+	alerts    SiteAlerter
+	stopSites chan struct{}
 }
 
 func NewLoadBalancer(database Repository, server Handler, log internal.LogHandler) *LoadBalancer {
@@ -359,6 +367,10 @@ func (lb *LoadBalancer) CheckPowerLimit(chargePointId string) {
 	// once both see the same slot free and take it.
 	location, _ := lb.getLocation(chargePointId)
 	if location == nil {
+		return
+	}
+	if site := lb.sites[location.Id]; site != nil {
+		lb.rebalanceSite(site, location, "session event "+chargePointId)
 		return
 	}
 	usedSlots := make(map[int]bool)
