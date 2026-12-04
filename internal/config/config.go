@@ -71,6 +71,37 @@ type Config struct {
 		// InviteCode is what /start must carry to subscribe. Empty closes registration.
 		InviteCode string `yaml:"telegram_invite_code" env-default:""`
 	}
+	// SitePower turns on the dynamic site limit for individual locations: the
+	// balancer reads the site's battery, PV and grid meter from gok-cs and shares
+	// what the grid connection has left between the sessions. A location not
+	// listed here, or listed with enabled false, keeps the fixed power slots.
+	SitePower []SitePower `yaml:"site_power"`
+}
+
+// SitePower is the dynamic limit configuration of one location. Zero numeric
+// fields take the defaults in power.DefaultSiteParams; cleanenv does not apply
+// env-default inside slices, so the defaults live in code.
+type SitePower struct {
+	LocationId string `yaml:"location_id"`
+	Enabled    bool   `yaml:"enabled"`
+	// GokUrl is the gok-cs base URL; the balancer calls GET <url>/api/site-power.
+	GokUrl string `yaml:"gok_url"`
+	// GokToken is sent as "Authorization: Token <secret>". Config only, never in the repo.
+	GokToken string `yaml:"gok_token"`
+	AgentId  string `yaml:"agent_id"`
+	Battery  string `yaml:"battery"`
+
+	GridLimitKw    float64 `yaml:"grid_limit_kw"`    // contracted grid limit, 99
+	MarginKw       float64 `yaml:"margin_kw"`        // kept free below the grid limit, 4
+	SocFloor       float64 `yaml:"soc_floor"`        // %, no discharge is counted below it, 8
+	HorizonMin     float64 `yaml:"horizon_min"`      // energy above the floor is spread over it, 60
+	CapacityKwh    float64 `yaml:"capacity_kwh"`     // battery capacity, 430
+	MaxDischargeKw float64 `yaml:"max_discharge_kw"` // battery inverter ceiling, 280
+	KwPerAmp       float64 `yaml:"kw_per_amp"`       // 0.693
+	MinAmps        int     `yaml:"min_amps"`         // per session, 10
+	MaxAmps        int     `yaml:"max_amps"`         // per session, 150
+	IntervalS      int     `yaml:"interval_s"`       // recalculation period, 30
+	PollS          int     `yaml:"poll_s"`           // gok-cs poll period, 10
 }
 
 var instance *Config
