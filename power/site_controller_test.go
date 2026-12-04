@@ -276,6 +276,9 @@ func TestSitePowerOffKeepsSlots(t *testing.T) {
 		"disabled":         {{LocationId: "loc1", Enabled: false, GokUrl: gok.srv.URL, GokToken: testToken, AgentId: "a"}},
 		"another location": {{LocationId: "other", Enabled: true, GokUrl: gok.srv.URL, GokToken: testToken, AgentId: "a"}},
 		"incomplete":       {{LocationId: "loc1", Enabled: true, GokUrl: gok.srv.URL}},
+		// evsys.yml after deploy with SITE_POWER_GOK_TOKEN unset
+		"enabled, empty token": {{LocationId: "loc1", Enabled: true, GokUrl: gok.srv.URL, GokToken: "",
+			AgentId: "0ccc42b67c3cd0a4", Battery: "ess"}},
 	}
 	for name, conf := range configs {
 		t.Run(name, func(t *testing.T) {
