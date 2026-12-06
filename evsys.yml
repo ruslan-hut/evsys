@@ -55,11 +55,11 @@ telegram:
   enabled: true
   telegram_api_key: ${TELEGRAM_API_KEY}
   telegram_invite_code: ${TELEGRAM_INVITE_CODE}
-# dynamic site limit (P-146); off until the owner enables it. Without a token
+# dynamic site limit (P-146); ELP pilot on since 2026-12-06 (P-148). Without a token
 # the location is not switched on and keeps the fixed slots.
 site_power:
   - location_id: ELP
-    enabled: false
+    enabled: true
     gok_url: https://bat.wattbrews.es
     gok_token: ${SITE_POWER_GOK_TOKEN}
     agent_id: 0ccc42b67c3cd0a4
