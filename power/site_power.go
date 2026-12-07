@@ -62,6 +62,14 @@ type SiteParams struct {
 	GateImportKw  float64
 	GateBatteryKw float64
 	GateHold      time.Duration
+	// GateChargeHold is how long the battery has to charge while the site
+	// imports before that blocks the discharge. At a session start the battery
+	// may still be charging from PV for a few seconds while the site imports
+	// (P-166); the night charge from the grid lasts hours.
+	GateChargeHold time.Duration
+	// GateAlertDelay: a block is alerted only once it is this old; a block
+	// released sooner stays in the log only.
+	GateAlertDelay time.Duration
 	// GateGap resets the detector's timers: frames missing for this long mean
 	// a condition was not seen to hold continuously.
 	GateGap time.Duration
@@ -94,6 +102,8 @@ func DefaultSiteParams() SiteParams {
 		GateImportKw:    3,
 		GateBatteryKw:   1,
 		GateHold:        60 * time.Second,
+		GateChargeHold:  90 * time.Second,
+		GateAlertDelay:  180 * time.Second,
 		GateGap:         35 * time.Second,
 	}
 }
@@ -127,6 +137,12 @@ func SiteParamsFrom(c config.SitePower) SiteParams {
 	}
 	if c.PollS > 0 {
 		p.Poll = time.Duration(c.PollS) * time.Second
+	}
+	if c.GateChargeHoldS > 0 {
+		p.GateChargeHold = time.Duration(c.GateChargeHoldS) * time.Second
+	}
+	if c.GateAlertDelayS > 0 {
+		p.GateAlertDelay = time.Duration(c.GateAlertDelayS) * time.Second
 	}
 	return p
 }
@@ -195,7 +211,10 @@ type Budget struct {
 	DischargeKw  float64
 	OutsideKw    float64
 	GridChargeKw float64 // battery charge from the grid, taken off (P-162)
-	CorrectionKw float64
+	// GridChargeHeld: the discharge is not counted on this frame because the
+	// battery charges from the grid (P-166), whatever the flag says.
+	GridChargeHeld bool
+	CorrectionKw   float64
 }
 
 // gridChargeKw is the battery's charge the PV does not cover, so the grid
@@ -207,7 +226,8 @@ func gridChargeKw(r *SiteReading) float64 {
 }
 
 // computeBudget: target + PV + available discharge − uncontrolled load −
-// grid charge of the battery, target = grid limit − margin; less a correction
+// grid charge of the battery, target = grid limit − margin; no discharge while
+// the flag is set or the battery charges from the grid; less a correction
 // when the import of the current 15-minute window is heading over the grid
 // limit.
 func computeBudget(in BudgetInput, p SiteParams) Budget {
@@ -219,7 +239,12 @@ func computeBudget(in BudgetInput, p SiteParams) Budget {
 	r := in.Reading
 	b := Budget{Mode: ModeNormal, PvKw: math.Max(0, r.PvW/1000), OutsideKw: in.OutsideKw,
 		GridChargeKw: gridChargeKw(r)}
-	if !in.DischargeBlocked {
+	// A battery charging from the grid is not going to discharge on this
+	// frame. The flag needs GateChargeHold to see a charge (a session start
+	// while charging from PV is not one); this takes the night TOU charge out
+	// from the first frame. PV charge leaves the grid charge at ~0.
+	b.GridChargeHeld = b.GridChargeKw > p.GateImportKw
+	if !in.DischargeBlocked && !b.GridChargeHeld {
 		b.DischargeKw = availableDischargeKw(r.Soc, p)
 	}
 	b.Kw = target + b.PvKw + b.DischargeKw - b.OutsideKw - b.GridChargeKw
@@ -366,10 +391,16 @@ func nextLimit(current, target int, lastChange, now time.Time, p SiteParams) (in
 // The flag starts set: until the battery has been seen discharging, nothing says
 // it will. It clears itself under load, since a battery allowed to discharge
 // covers the 95 kW the sessions get without it.
+//
+// Charging while importing blocks after GateChargeHold, standing still after
+// GateHold. The idle timer runs through charging frames too (neither is a
+// discharge), but fires only on a frame that is not charging, so a charge is
+// held to its own, longer timer.
 type dischargeGate struct {
 	blocked      bool
 	lastSeen     time.Time
 	idleSince    time.Time
+	chargeSince  time.Time
 	dischargeSin time.Time
 }
 
@@ -385,7 +416,7 @@ func (g *dischargeGate) update(r *SiteReading, p SiteParams) (bool, string) {
 		return false, ""
 	}
 	if !g.lastSeen.IsZero() && t.Sub(g.lastSeen) > p.GateGap {
-		g.idleSince, g.dischargeSin = time.Time{}, time.Time{}
+		g.idleSince, g.chargeSince, g.dischargeSin = time.Time{}, time.Time{}, time.Time{}
 	}
 	g.lastSeen = t
 
@@ -404,6 +435,13 @@ func (g *dischargeGate) update(r *SiteReading, p SiteParams) (bool, string) {
 	} else {
 		g.idleSince = time.Time{}
 	}
+	if charging {
+		if g.chargeSince.IsZero() {
+			g.chargeSince = t
+		}
+	} else {
+		g.chargeSince = time.Time{}
+	}
 	if discharging {
 		if g.dischargeSin.IsZero() {
 			g.dischargeSin = t
@@ -413,12 +451,11 @@ func (g *dischargeGate) update(r *SiteReading, p SiteParams) (bool, string) {
 	}
 
 	if !g.blocked {
-		if charging {
+		if charging && t.Sub(g.chargeSince) >= p.GateChargeHold {
 			g.blocked = true
-			g.idleSince = time.Time{}
 			return true, "battery charging while importing"
 		}
-		if idle && t.Sub(g.idleSince) >= p.GateHold {
+		if idle && !charging && t.Sub(g.idleSince) >= p.GateHold {
 			g.blocked = true
 			return true, "battery not discharging while importing"
 		}

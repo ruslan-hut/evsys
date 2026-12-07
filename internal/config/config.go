@@ -102,6 +102,12 @@ type SitePower struct {
 	MaxAmps        int     `yaml:"max_amps"`         // per session, 150
 	IntervalS      int     `yaml:"interval_s"`       // recalculation period, 30
 	PollS          int     `yaml:"poll_s"`           // gok-cs poll period, 10
+	// GateChargeHoldS: the battery charging while the site imports blocks the
+	// discharge only after this many seconds in a row, 90 (P-166).
+	GateChargeHoldS int `yaml:"gate_charge_hold_s"`
+	// GateAlertDelayS: the "discharge not allowed" alert goes out only once the
+	// block is this many seconds old, 180 (P-166).
+	GateAlertDelayS int `yaml:"gate_alert_delay_s"`
 }
 
 var instance *Config

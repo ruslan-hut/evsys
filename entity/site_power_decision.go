@@ -33,6 +33,7 @@ type SitePowerDecision struct {
 	CorrectionKw     float64 `json:"correction_kw" bson:"correction_kw"`
 	BudgetKw         float64 `json:"budget_kw" bson:"budget_kw"`
 	BelowMinimum     bool    `json:"below_minimum" bson:"below_minimum"`
+	GridChargeHeld   bool    `json:"grid_charge_held,omitempty" bson:"grid_charge_held,omitempty"` // no discharge counted: the battery charged from the grid on this frame (P-166)
 
 	Sessions []SitePowerSession `json:"sessions" bson:"sessions"`
 }

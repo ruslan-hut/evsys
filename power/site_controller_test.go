@@ -610,7 +610,7 @@ func TestSiteAlertsOncePerState(t *testing.T) {
 		if n := len(f.alerts.all()); n != 0 {
 			t.Fatalf("alerted the first release: %v", f.alerts.all())
 		}
-		for i := 0; i < 12; i++ { // two minutes of import without discharge
+		for i := 0; i < 30; i++ { // five minutes of import without discharge
 			f.clock.advance(10 * time.Second)
 			f.reading(SiteReading{Soc: 98, LoadW: 50000, GridImportW: 50000})
 		}
@@ -623,6 +623,169 @@ func TestSiteAlertsOncePerState(t *testing.T) {
 		}
 		if n := f.alerts.count("Restored: battery discharging"); n != 1 {
 			t.Fatalf("%d recovery alerts: %v", n, f.alerts.all())
+		}
+	})
+}
+
+// P-166: a block is alerted only once it is GateAlertDelay (180 s) old; one
+// released sooner is in the log, not in Telegram. The flag itself and the
+// recalculation are not delayed.
+func TestSiteGateAlertDelay(t *testing.T) {
+	charge := SiteReading{Soc: 60, BatteryW: -15000, LoadW: 20000, GridImportW: 12000}
+	discharge := SiteReading{Soc: 60, BatteryW: 40000, LoadW: 40000}
+
+	t.Run("a session start while charging from PV is not news", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(60)
+		for i := 0; i < 3; i++ { // 20 s of import while the battery still charges
+			f.clock.advance(10 * time.Second)
+			f.reading(charge)
+		}
+		for i := 0; i < 20; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(discharge)
+		}
+		if f.site.blocked() || f.log.hasWarn("discharge NOT allowed") {
+			t.Fatal("a 20 s charge at a session start blocked the discharge")
+		}
+		if n := len(f.alerts.all()); n != 0 {
+			t.Fatalf("alerts: %v", f.alerts.all())
+		}
+	})
+
+	t.Run("a short block is logged, not alerted", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(60)
+		for i := 0; i < 10; i++ { // blocks at 90 s
+			f.clock.advance(10 * time.Second)
+			f.reading(charge)
+		}
+		if !f.site.blocked() || !f.log.hasWarn("discharge NOT allowed (battery charging while importing)") {
+			t.Fatal("90 s of charging while importing did not block")
+		}
+		for i := 0; i < 12; i++ { // released 60 s later, well within 180 s
+			f.clock.advance(10 * time.Second)
+			f.reading(discharge)
+		}
+		if f.site.blocked() || !f.log.hasWarn("discharge allowed (battery discharging)") {
+			t.Fatal("not released")
+		}
+		if n := len(f.alerts.all()); n != 0 {
+			t.Fatalf("alerts: %v", f.alerts.all())
+		}
+	})
+
+	t.Run("a long block is alerted once, then restored", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(60)
+		var blockedAt time.Time
+		for i := 0; i < 40; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(charge)
+			if blockedAt.IsZero() && f.site.blocked() {
+				blockedAt = f.clock.now()
+			}
+			if n := f.alerts.count("discharge NOT allowed"); n > 0 && f.clock.now().Sub(blockedAt) < 180*time.Second {
+				t.Fatalf("alerted %v after the block", f.clock.now().Sub(blockedAt))
+			}
+		}
+		if n := f.alerts.count("Battery discharge NOT allowed: battery charging while importing"); n != 1 {
+			t.Fatalf("%d alerts: %v", n, f.alerts.all())
+		}
+		for i := 0; i < 12; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(discharge)
+		}
+		if n := f.alerts.count("Restored: battery discharging"); n != 1 || len(f.alerts.all()) != 2 {
+			t.Fatalf("alerts: %v", f.alerts.all())
+		}
+	})
+
+	t.Run("the block a restart begins with is not alerted", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		for i := 0; i < 40; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(SiteReading{Soc: 40, BatteryW: -60000, LoadW: 1000, GridImportW: 61000})
+		}
+		if !f.site.blocked() || len(f.alerts.all()) != 0 {
+			t.Fatalf("blocked %v, alerts %v", f.site.blocked(), f.alerts.all())
+		}
+	})
+
+	t.Run("night grid charge after a day of discharge blocks and is alerted", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(40)
+		night := SiteReading{Soc: 40, BatteryW: -60000, LoadW: 1000, GridImportW: 61000}
+		for i := 0; i < 9; i++ { // 0..80 s: still counted
+			f.clock.advance(10 * time.Second)
+			f.reading(night)
+		}
+		if f.site.blocked() {
+			t.Fatal("blocked before 90 s")
+		}
+		f.clock.advance(10 * time.Second)
+		f.reading(night)
+		if !f.site.blocked() {
+			t.Fatal("night charge from the grid not blocked after 90 s")
+		}
+		for i := 0; i < 18; i++ {
+			f.clock.advance(10 * time.Second)
+			f.reading(night)
+		}
+		if n := f.alerts.count("discharge NOT allowed"); n != 1 {
+			t.Fatalf("%d alerts: %v", n, f.alerts.all())
+		}
+	})
+}
+
+
+// P-166: the first night frame with the flag clear already counts no
+// discharge, and the journal says why; a session start while the battery
+// charges from PV keeps the discharge.
+func TestSitePowerGridChargeHeld(t *testing.T) {
+	lastDecision := func(t *testing.T, f *siteFixture, n int) *entity.SitePowerDecision {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if j := f.repo.journaled(); len(j) >= n {
+				return j[len(j)-1]
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("no journal entry")
+		return nil
+	}
+
+	t.Run("night charge with the flag clear", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(40)
+		f.connectors[0].CurrentTransactionId = 6300
+		f.clock.advance(10 * time.Second)
+		f.reading(SiteReading{Soc: 40, BatteryW: -60000, LoadW: 1000, GridImportW: 61000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+		if f.site.blocked() {
+			t.Fatal("the flag is not to be set on the first frame")
+		}
+		d := lastDecision(t, f, 1)
+		if d.DischargeKw != 0 || !d.GridChargeHeld || d.DischargeBlocked {
+			t.Fatalf("journal entry %+v", d)
+		}
+		f.log.waitForEvent(t, "discharge 0.0 (grid charge)")
+		if got := lastLimit(f.server, 6300); got > 50 {
+			t.Fatalf("limit %d A with the battery charging from the grid", got)
+		}
+	})
+
+	t.Run("session start while charging from PV", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(40)
+		f.connectors[0].CurrentTransactionId = 6301
+		f.clock.advance(10 * time.Second)
+		f.reading(SiteReading{Soc: 40, BatteryW: -15000, PvW: 17000, LoadW: 14000, GridImportW: 12000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+		d := lastDecision(t, f, 1)
+		if d.GridChargeHeld || !near(d.DischargeKw, availableDischargeKw(40, f.site.params), 1e-9) {
+			t.Fatalf("journal entry %+v", d)
 		}
 	})
 }

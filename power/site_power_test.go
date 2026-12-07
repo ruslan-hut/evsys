@@ -187,6 +187,37 @@ func TestGridChargeDeducted(t *testing.T) {
 	})
 }
 
+// P-166: a battery charging from the grid counts no discharge on that very
+// frame, whatever the flag says; a charge from PV does not stop it.
+func TestGridChargeHoldsDischarge(t *testing.T) {
+	p := DefaultSiteParams()
+	soc40 := availableDischargeKw(40, p)
+	cases := []struct {
+		name      string
+		r         SiteReading
+		held      bool
+		discharge float64
+	}{
+		{"night TOU charge, flag clear", SiteReading{Soc: 40, BatteryW: -60000, GridImportW: 61000}, true, 0},
+		{"session start while charging from PV", SiteReading{Soc: 40, BatteryW: -15000, PvW: 17000, GridImportW: 12000}, false, soc40},
+		{"grid charge at the threshold", SiteReading{Soc: 40, BatteryW: -13000, PvW: 10000, GridImportW: 5000}, false, soc40},
+		{"grid charge over the threshold", SiteReading{Soc: 40, BatteryW: -13500, PvW: 10000, GridImportW: 5000}, true, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.r
+			r.MeasuredAt, r.Fresh = t0, true
+			b := computeBudget(BudgetInput{Usable: true, OutsideKw: 1, Reading: &r}, p)
+			if b.GridChargeHeld != c.held || !near(b.DischargeKw, c.discharge, 1e-9) {
+				t.Fatalf("held %v discharge %.1f, want %v %.1f", b.GridChargeHeld, b.DischargeKw, c.held, c.discharge)
+			}
+			if want := 95 + b.PvKw + c.discharge - 1 - b.GridChargeKw; !near(b.Kw, want, 1e-9) {
+				t.Fatalf("budget %.1f, want %.1f", b.Kw, want)
+			}
+		})
+	}
+}
+
 // The case that started P-128: one session of ~101 kW at 160 A with an empty
 // battery and ~35 kW the sessions do not explain. The session is held to
 // ~60 kW, which keeps the import at ~95 kW instead of 136.6 kW.
@@ -423,17 +454,81 @@ func TestDischargeGate(t *testing.T) {
 	})
 
 	// 12-02 10:20–13:45Z: the battery charges from the grid at ~99 kW import
-	t.Run("12-02 charging from the grid blocks at once", func(t *testing.T) {
+	t.Run("12-02 charging from the grid blocks after 90 s", func(t *testing.T) {
 		g := allowedGate(t, p, start)
-		at := start.Add(2 * time.Minute)
+		from := start.Add(2 * time.Minute)
+		charge := SiteReading{Soc: 70, BatteryW: -88000, GridImportW: 99000}
+		changes := feed(g, p, from, 10*time.Second, 9, charge) // 0..80 s
+		if len(changes) != 0 || g.blocked {
+			t.Fatal("blocked before 90 s of charging")
+		}
+		at := from.Add(90 * time.Second)
 		changed, reason := g.update(&SiteReading{Soc: 70, BatteryW: -88000, GridImportW: 99000, MeasuredAt: at}, p)
-		if !changed || !g.blocked {
+		if !changed || !g.blocked || reason != "battery charging while importing" {
 			t.Fatalf("charging from the grid did not block: %v %q", changed, reason)
 		}
 		b := computeBudget(BudgetInput{Usable: true, DischargeBlocked: g.blocked, OutsideKw: 1,
 			Reading: &SiteReading{Soc: 70, Fresh: true, MeasuredAt: at}}, p)
 		if b.DischargeKw != 0 {
 			t.Fatalf("discharge %.1f kW counted while charging from the grid", b.DischargeKw)
+		}
+	})
+
+	// P-166, 12-06: by day the logger sends the PV surplus into the battery
+	// (~-15 kW). At a session start the site imports up to 12 kW for a few
+	// seconds before the battery turns to discharge; that is not a block.
+	t.Run("12-06 session start while charging from PV does not block", func(t *testing.T) {
+		g := allowedGate(t, p, start)
+		from := start.Add(5 * time.Minute)
+		feed(g, p, from, 10*time.Second, 6, SiteReading{Soc: 60, BatteryW: -15000, PvW: 30000}) // no import
+		feed(g, p, from.Add(60*time.Second), 10*time.Second, 2, SiteReading{Soc: 60, BatteryW: -15000, PvW: 30000, GridImportW: 12000})
+		feed(g, p, from.Add(80*time.Second), 10*time.Second, 10, SiteReading{Soc: 60, BatteryW: 40000, PvW: 30000})
+		if g.blocked {
+			t.Fatal("a 20 s import at a session start blocked the discharge")
+		}
+	})
+
+	t.Run("charging under 90 s, then discharging, does not block", func(t *testing.T) {
+		g := allowedGate(t, p, start)
+		from := start.Add(5 * time.Minute)
+		changes := feed(g, p, from, 10*time.Second, 9, SiteReading{Soc: 60, BatteryW: -15000, GridImportW: 12000}) // 80 s
+		changes = append(changes, feed(g, p, from.Add(90*time.Second), 10*time.Second, 10, SiteReading{Soc: 60, BatteryW: 40000})...)
+		if len(changes) != 0 || g.blocked {
+			t.Fatalf("blocked: %v", changes)
+		}
+	})
+
+	t.Run("a break in the charge restarts its timer", func(t *testing.T) {
+		g := allowedGate(t, p, start)
+		from := start.Add(5 * time.Minute)
+		charge := SiteReading{Soc: 60, BatteryW: -15000, GridImportW: 12000}
+		feed(g, p, from, 10*time.Second, 8, charge) // 0..70 s
+		feed(g, p, from.Add(80*time.Second), 10*time.Second, 1, SiteReading{Soc: 60, BatteryW: 20000})
+		feed(g, p, from.Add(90*time.Second), 10*time.Second, 8, charge) // 90..160 s
+		if g.blocked {
+			t.Fatal("charge before the break was counted")
+		}
+		feed(g, p, from.Add(170*time.Second), 10*time.Second, 2, charge) // 170, 180 s
+		if !g.blocked {
+			t.Fatal("not blocked after 90 s of charging since the break")
+		}
+	})
+
+	t.Run("charging at the SoC floor blocks too", func(t *testing.T) {
+		g := allowedGate(t, p, start)
+		changes := feed(g, p, start.Add(5*time.Minute), 10*time.Second, 10, SiteReading{Soc: 5, BatteryW: -60000, GridImportW: 61000})
+		if len(changes) != 1 || !changes[0].Equal(start.Add(5*time.Minute+90*time.Second)) || !g.blocked {
+			t.Fatalf("changes %v, blocked %v", changes, g.blocked)
+		}
+	})
+
+	t.Run("charge time counts towards the idle hold", func(t *testing.T) {
+		g := allowedGate(t, p, start)
+		from := start.Add(5 * time.Minute)
+		feed(g, p, from, 10*time.Second, 5, SiteReading{Soc: 60, BatteryW: -15000, GridImportW: 12000}) // 0..40 s
+		changes := feed(g, p, from.Add(50*time.Second), 10*time.Second, 2, SiteReading{Soc: 60, GridImportW: 12000})
+		if len(changes) != 1 || !changes[0].Equal(from.Add(60*time.Second)) || !g.blocked {
+			t.Fatalf("changes %v: 60 s without discharge while importing must block", changes)
 		}
 	})
 
@@ -508,11 +603,11 @@ func TestDischargeGate(t *testing.T) {
 
 	t.Run("blocked, then released after 60 s of discharge", func(t *testing.T) {
 		g := allowedGate(t, p, start)
-		g.update(&SiteReading{Soc: 70, BatteryW: -50000, GridImportW: 60000, MeasuredAt: start.Add(3 * time.Minute)}, p)
+		feed(g, p, start.Add(2*time.Minute), 10*time.Second, 10, SiteReading{Soc: 70, BatteryW: -50000, GridImportW: 60000})
 		if !g.blocked {
 			t.Fatal("not blocked")
 		}
-		changes := feed(g, p, start.Add(3*time.Minute+10*time.Second), 10*time.Second, 7, SiteReading{Soc: 70, BatteryW: 40000})
+		changes := feed(g, p, start.Add(3*time.Minute+40*time.Second), 10*time.Second, 7, SiteReading{Soc: 70, BatteryW: 40000})
 		if len(changes) != 1 || g.blocked {
 			t.Fatalf("not released: %v", changes)
 		}
@@ -551,6 +646,13 @@ func TestSiteParamsFrom(t *testing.T) {
 	}
 	if p.GridLimitKw != 99 || p.SocFloor != 8 || p.MaxAmps != 150 || p.KwPerAmp != 0.693 || p.Poll != 10*time.Second {
 		t.Fatalf("defaults not kept: %+v", p)
+	}
+	if p.GateChargeHold != 90*time.Second || p.GateAlertDelay != 180*time.Second {
+		t.Fatalf("gate defaults: %v %v", p.GateChargeHold, p.GateAlertDelay)
+	}
+	p = SiteParamsFrom(config.SitePower{GateChargeHoldS: 120, GateAlertDelayS: 300})
+	if p.GateChargeHold != 120*time.Second || p.GateAlertDelay != 300*time.Second {
+		t.Fatalf("gate values not applied: %v %v", p.GateChargeHold, p.GateAlertDelay)
 	}
 }
 
