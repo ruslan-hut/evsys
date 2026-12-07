@@ -737,3 +737,55 @@ func TestSiteGateAlertDelay(t *testing.T) {
 		}
 	})
 }
+
+
+// P-166: the first night frame with the flag clear already counts no
+// discharge, and the journal says why; a session start while the battery
+// charges from PV keeps the discharge.
+func TestSitePowerGridChargeHeld(t *testing.T) {
+	lastDecision := func(t *testing.T, f *siteFixture, n int) *entity.SitePowerDecision {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if j := f.repo.journaled(); len(j) >= n {
+				return j[len(j)-1]
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("no journal entry")
+		return nil
+	}
+
+	t.Run("night charge with the flag clear", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(40)
+		f.connectors[0].CurrentTransactionId = 6300
+		f.clock.advance(10 * time.Second)
+		f.reading(SiteReading{Soc: 40, BatteryW: -60000, LoadW: 1000, GridImportW: 61000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+		if f.site.blocked() {
+			t.Fatal("the flag is not to be set on the first frame")
+		}
+		d := lastDecision(t, f, 1)
+		if d.DischargeKw != 0 || !d.GridChargeHeld || d.DischargeBlocked {
+			t.Fatalf("journal entry %+v", d)
+		}
+		f.log.waitForEvent(t, "discharge 0.0 (grid charge)")
+		if got := lastLimit(f.server, 6300); got > 50 {
+			t.Fatalf("limit %d A with the battery charging from the grid", got)
+		}
+	})
+
+	t.Run("session start while charging from PV", func(t *testing.T) {
+		f := newSiteFixture(t, 1)
+		f.gateOpen(40)
+		f.connectors[0].CurrentTransactionId = 6301
+		f.clock.advance(10 * time.Second)
+		f.reading(SiteReading{Soc: 40, BatteryW: -15000, PvW: 17000, LoadW: 14000, GridImportW: 12000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+		d := lastDecision(t, f, 1)
+		if d.GridChargeHeld || !near(d.DischargeKw, availableDischargeKw(40, f.site.params), 1e-9) {
+			t.Fatalf("journal entry %+v", d)
+		}
+	})
+}

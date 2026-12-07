@@ -211,7 +211,10 @@ type Budget struct {
 	DischargeKw  float64
 	OutsideKw    float64
 	GridChargeKw float64 // battery charge from the grid, taken off (P-162)
-	CorrectionKw float64
+	// GridChargeHeld: the discharge is not counted on this frame because the
+	// battery charges from the grid (P-166), whatever the flag says.
+	GridChargeHeld bool
+	CorrectionKw   float64
 }
 
 // gridChargeKw is the battery's charge the PV does not cover, so the grid
@@ -223,7 +226,8 @@ func gridChargeKw(r *SiteReading) float64 {
 }
 
 // computeBudget: target + PV + available discharge − uncontrolled load −
-// grid charge of the battery, target = grid limit − margin; less a correction
+// grid charge of the battery, target = grid limit − margin; no discharge while
+// the flag is set or the battery charges from the grid; less a correction
 // when the import of the current 15-minute window is heading over the grid
 // limit.
 func computeBudget(in BudgetInput, p SiteParams) Budget {
@@ -235,7 +239,12 @@ func computeBudget(in BudgetInput, p SiteParams) Budget {
 	r := in.Reading
 	b := Budget{Mode: ModeNormal, PvKw: math.Max(0, r.PvW/1000), OutsideKw: in.OutsideKw,
 		GridChargeKw: gridChargeKw(r)}
-	if !in.DischargeBlocked {
+	// A battery charging from the grid is not going to discharge on this
+	// frame. The flag needs GateChargeHold to see a charge (a session start
+	// while charging from PV is not one); this takes the night TOU charge out
+	// from the first frame. PV charge leaves the grid charge at ~0.
+	b.GridChargeHeld = b.GridChargeKw > p.GateImportKw
+	if !in.DischargeBlocked && !b.GridChargeHeld {
 		b.DischargeKw = availableDischargeKw(r.Soc, p)
 	}
 	b.Kw = target + b.PvKw + b.DischargeKw - b.OutsideKw - b.GridChargeKw

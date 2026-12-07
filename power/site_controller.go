@@ -428,6 +428,7 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 		OutsideKw:        budget.OutsideKw,
 		ManagedKw:        managedKw,
 		GridChargeKw:     budget.GridChargeKw,
+		GridChargeHeld:   budget.GridChargeHeld,
 		CorrectionKw:     budget.CorrectionKw,
 		BudgetKw:         budget.Kw,
 		PvKw:             budget.PvKw,
@@ -517,7 +518,7 @@ func (lb *LoadBalancer) journal(d *entity.SitePowerDecision) {
 	}
 	lb.log.FeatureEvent(siteFeatureName, d.LocationId, fmt.Sprintf(
 		"%s [%s]: SoC %.1f%% PV %.1f import %.1f outside %.1f discharge %.1f%s grid charge %.1f correction %.1f -> budget %.1f kW; %s",
-		d.Mode, d.Trigger, d.Soc, d.PvKw, d.ImportKw, d.OutsideKw, d.DischargeKw, blockedMark(d.DischargeBlocked),
+		d.Mode, d.Trigger, d.Soc, d.PvKw, d.ImportKw, d.OutsideKw, d.DischargeKw, dischargeMark(d.DischargeBlocked, d.GridChargeHeld),
 		d.GridChargeKw, d.CorrectionKw, d.BudgetKw, strings.Join(parts, ", ")))
 	if j, ok := lb.database.(SitePowerJournal); ok {
 		go func() {
@@ -528,9 +529,14 @@ func (lb *LoadBalancer) journal(d *entity.SitePowerDecision) {
 	}
 }
 
-func blockedMark(blocked bool) string {
-	if blocked {
+func dischargeMark(blocked, gridCharge bool) string {
+	switch {
+	case blocked && gridCharge:
+		return " (not allowed, grid charge)"
+	case blocked:
 		return " (not allowed)"
+	case gridCharge:
+		return " (grid charge)"
 	}
 	return ""
 }

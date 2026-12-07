@@ -187,6 +187,37 @@ func TestGridChargeDeducted(t *testing.T) {
 	})
 }
 
+// P-166: a battery charging from the grid counts no discharge on that very
+// frame, whatever the flag says; a charge from PV does not stop it.
+func TestGridChargeHoldsDischarge(t *testing.T) {
+	p := DefaultSiteParams()
+	soc40 := availableDischargeKw(40, p)
+	cases := []struct {
+		name      string
+		r         SiteReading
+		held      bool
+		discharge float64
+	}{
+		{"night TOU charge, flag clear", SiteReading{Soc: 40, BatteryW: -60000, GridImportW: 61000}, true, 0},
+		{"session start while charging from PV", SiteReading{Soc: 40, BatteryW: -15000, PvW: 17000, GridImportW: 12000}, false, soc40},
+		{"grid charge at the threshold", SiteReading{Soc: 40, BatteryW: -13000, PvW: 10000, GridImportW: 5000}, false, soc40},
+		{"grid charge over the threshold", SiteReading{Soc: 40, BatteryW: -13500, PvW: 10000, GridImportW: 5000}, true, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := c.r
+			r.MeasuredAt, r.Fresh = t0, true
+			b := computeBudget(BudgetInput{Usable: true, OutsideKw: 1, Reading: &r}, p)
+			if b.GridChargeHeld != c.held || !near(b.DischargeKw, c.discharge, 1e-9) {
+				t.Fatalf("held %v discharge %.1f, want %v %.1f", b.GridChargeHeld, b.DischargeKw, c.held, c.discharge)
+			}
+			if want := 95 + b.PvKw + c.discharge - 1 - b.GridChargeKw; !near(b.Kw, want, 1e-9) {
+				t.Fatalf("budget %.1f, want %.1f", b.Kw, want)
+			}
+		})
+	}
+}
+
 // The case that started P-128: one session of ~101 kW at 160 A with an empty
 // battery and ~35 kW the sessions do not explain. The session is held to
 // ~60 kW, which keeps the import at ~95 kW instead of 136.6 kW.
