@@ -55,6 +55,10 @@ type siteController struct {
 	// is worth one too. The flag starts set without an alert, and its first
 	// release after a restart is not news.
 	gateAlerted bool
+	// blockedSince and blockReason: when and why the flag was last set. Zero
+	// for the block a controller starts with.
+	blockedSince time.Time
+	blockReason  string
 
 	// The rest is only touched by rebalanceSite, under the balancer lock.
 	lastChange   map[int]time.Time // transaction id -> last limit sent
@@ -176,7 +180,8 @@ func (lb *LoadBalancer) runSite(site *siteController) {
 }
 
 // pollSite reads gok-cs once and feeds the discharge detector. A change of the
-// "discharge not allowed" flag is journaled, alerted, and recalculated at once.
+// "discharge not allowed" flag is journaled and recalculated at once; a block is
+// alerted only once it is GateAlertDelay old, so it may be on a later poll.
 func (lb *LoadBalancer) pollSite(site *siteController) {
 	ctx, cancel := context.WithTimeout(context.Background(), gokRequestTimeout)
 	defer cancel()
@@ -189,32 +194,45 @@ func (lb *LoadBalancer) pollSite(site *siteController) {
 		blocked := site.blocked()
 		text := fmt.Sprintf("discharge %s (%s)", allowedText(!blocked), reason)
 		lb.log.Warn(fmt.Sprintf("site power %s: %s", site.locationId, text))
-		if site.takeGateAlert(blocked) {
-			if blocked {
-				lb.siteAlert(site.locationId, "Battery discharge NOT allowed: "+reason+
-					". Budget without the battery; sessions limited")
-			} else {
-				lb.siteAlert(site.locationId, "Restored: battery discharging again, discharge counted")
-			}
-		}
+	}
+	switch alert, why := site.takeGateAlert(); alert {
+	case gateAlertBlocked:
+		lb.siteAlert(site.locationId, "Battery discharge NOT allowed: "+why+
+			". Budget without the battery; sessions limited")
+	case gateAlertRestored:
+		lb.siteAlert(site.locationId, "Restored: battery discharging again, discharge counted")
+	}
+	if changed {
 		lb.rebalanceSiteById(site, "discharge flag: "+reason)
 	}
 }
 
-// takeGateAlert reports whether a change of the flag is to be alerted: every
-// block, and a release only of a block that was alerted.
-func (s *siteController) takeGateAlert(blocked bool) bool {
+type gateAlert int
+
+const (
+	gateAlertNone gateAlert = iota
+	gateAlertBlocked
+	gateAlertRestored
+)
+
+// takeGateAlert reports which alert of the flag is due now, with the reason of
+// the block: a block once it is GateAlertDelay old, and a release only of a
+// block that was alerted. The block a controller starts with is never alerted.
+func (s *siteController) takeGateAlert() (gateAlert, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if blocked {
-		s.gateAlerted = true
-		return true
+	if s.gate.blocked {
+		if !s.gateAlerted && !s.blockedSince.IsZero() && s.now().Sub(s.blockedSince) >= s.params.GateAlertDelay {
+			s.gateAlerted = true
+			return gateAlertBlocked, s.blockReason
+		}
+		return gateAlertNone, ""
 	}
 	if s.gateAlerted {
 		s.gateAlerted = false
-		return true
+		return gateAlertRestored, ""
 	}
-	return false
+	return gateAlertNone, ""
 }
 
 // siteAlert goes to the operators; the feature log already has the details.
@@ -244,7 +262,15 @@ func (s *siteController) observe(reading *SiteReading, err error) (bool, string)
 	if !reading.usable(now, now, s.params) {
 		return false, ""
 	}
-	return s.gate.update(reading, s.params)
+	changed, reason := s.gate.update(reading, s.params)
+	if changed {
+		if s.gate.blocked {
+			s.blockedSince, s.blockReason = now, reason
+		} else {
+			s.blockedSince, s.blockReason = time.Time{}, ""
+		}
+	}
+	return changed, reason
 }
 
 func (s *siteController) blocked() bool {

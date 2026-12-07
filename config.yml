@@ -78,3 +78,5 @@ site_power:
     max_amps: 150
     interval_s: 30
     poll_s: 10
+    gate_charge_hold_s: 90   # battery charging while importing blocks the discharge after this long
+    gate_alert_delay_s: 180  # "discharge NOT allowed" is alerted only once the block is this old
