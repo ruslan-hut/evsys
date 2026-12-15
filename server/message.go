@@ -61,6 +61,19 @@ type CallRequest struct {
 	Payload  ocpp.Request
 }
 
+// CreateCallRequest wraps an outgoing request into a CALL frame. It does not
+// validate the request, on purpose (P-244):
+//   - most outgoing 1.6 types have no Validate() at all, so a check here would
+//     not cover them;
+//   - some 2.0.1 Validate() methods are stricter than the schema, e.g.
+//     SetVariablesRequest refuses an empty attributeValue, which the schema
+//     allows and which is how a variable is cleared;
+//   - the On* handlers write the FeatureEvent before the request gets here, so
+//     a refusal at this point would still leave a log line for a request that
+//     never went out.
+//
+// Requests whose content comes from an API caller are validated in their
+// handler instead (OnRemoteStartTransaction, OnRequestStartTransaction).
 func CreateCallRequest(request ocpp.Request) (CallRequest, error) {
 	callRequest := CallRequest{
 		TypeId:   CallTypeRequest,
