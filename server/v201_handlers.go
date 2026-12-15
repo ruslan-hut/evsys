@@ -439,8 +439,6 @@ func (h *V201Handlers) OnStatusNotification(chargePointId string, request *avail
 
 // OnRequestStartTransaction creates a RequestStartTransaction request for OCPP 2.0.1
 func (h *V201Handlers) OnRequestStartTransaction(chargePointId string, connectorId int, payload string) (ocpp.Request, error) {
-	h.logger.FeatureEvent("RequestStartTransaction", chargePointId, fmt.Sprintf("v2.0.1: connector=%d", connectorId))
-
 	// Parse IdToken from payload (expected format: "userId" or JSON object)
 	idToken := v201.IdToken{
 		IdToken: payload,
@@ -470,6 +468,13 @@ func (h *V201Handlers) OnRequestStartTransaction(chargePointId string, connector
 	if connectorId > 0 {
 		request.EvseId = &connectorId
 	}
+
+	// An empty or over-long IdToken (IdTokenType: required, max 36) is refused
+	// before anything is logged or sent, as in the 1.6 OnRemoteStartTransaction (P-244).
+	if err := request.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid request: %w", err)
+	}
+	h.logger.FeatureEvent("RequestStartTransaction", chargePointId, fmt.Sprintf("v2.0.1: connector=%d", connectorId))
 
 	return request, nil
 }

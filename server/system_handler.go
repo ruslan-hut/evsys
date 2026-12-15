@@ -1346,6 +1346,12 @@ func (h *SystemHandler) OnRemoteStartTransaction(chargePointId string, connector
 	if connectorId > 0 {
 		request.ConnectorId = &connectorId
 	}
+	// Checked here, not on the way out: a refused request must leave no trace
+	// in the feature log, and the error goes back to the API caller the same
+	// way as an unknown charge point does.
+	if err := request.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid request: %w", err)
+	}
 	h.logger.FeatureEvent(request.GetFeatureName(), chargePointId, fmt.Sprintf("remote start transaction on connector: %v; for id: %s", connectorId, idTag))
 	return request, nil
 }
