@@ -52,6 +52,19 @@ type SiteParams struct {
 	// LimitBoundShare: a session drawing at least this share of its current
 	// limit is held back by the limit, and its demand is unknown.
 	LimitBoundShare float64
+	// KwPerAmpBound is the power per ampere of limit a car actually takes when
+	// the limit holds it, 0.60-0.67 on the R150C (P-145, P-146). It only tells
+	// whether a session is held by its limit; the budget and the limits keep
+	// KwPerAmp, the safe side. Measured against 0.693, a car drawing 0.62 kW/A
+	// at its limit looked like its own choice and stayed there (P-198).
+	KwPerAmpBound float64
+	// TrialUpAfter: a session kept below its fair share this long while the
+	// budget has room for more is given its share on trial, and not more often
+	// than once per this period (P-198).
+	TrialUpAfter time.Duration
+	// TrialHold is how long a trial raise stands before the session's reading
+	// decides again: the car needs time to ramp up and report it.
+	TrialHold time.Duration
 	// MeterMaxAge: an older session reading is not used.
 	MeterMaxAge  time.Duration
 	StepDownAmps int           // a lower limit is sent at once when it is lower by this much
@@ -95,6 +108,9 @@ func DefaultSiteParams() SiteParams {
 		OutsideHold:     5 * time.Minute,
 		DemandHeadroom:  1.1,
 		LimitBoundShare: 0.9,
+		KwPerAmpBound:   0.62,
+		TrialUpAfter:    5 * time.Minute,
+		TrialHold:       2 * time.Minute,
 		MeterMaxAge:     10 * time.Minute,
 		StepDownAmps:    5,
 		StepUpAmps:      10,
@@ -126,6 +142,10 @@ func SiteParamsFrom(c config.SitePower) SiteParams {
 	setF(&p.CapacityKwh, c.CapacityKwh)
 	setF(&p.MaxDischargeKw, c.MaxDischargeKw)
 	setF(&p.KwPerAmp, c.KwPerAmp)
+	setF(&p.KwPerAmpBound, c.KwPerAmpBound)
+	if c.TrialUpAfterS > 0 {
+		p.TrialUpAfter = time.Duration(c.TrialUpAfterS) * time.Second
+	}
 	if c.MinAmps > 0 {
 		p.MinAmps = c.MinAmps
 	}
@@ -336,13 +356,14 @@ func belowMinimum(n int, budget, lo float64) bool {
 // recent reading, or one drawing close to its current limit, is held back by
 // something we cannot see past and may take anything up to the ceiling; a
 // session drawing clearly less than its limit is the car's choice, and gets its
-// power plus headroom.
+// power plus headroom. "Close to its limit" is measured with KwPerAmpBound, what
+// cars really take per ampere, not with the budget's KwPerAmp.
 func sessionDemandKw(powerKw float64, known bool, limitAmps int, p SiteParams) float64 {
 	hi := float64(p.MaxAmps) * p.KwPerAmp
 	if !known {
 		return hi
 	}
-	if limitAmps > 0 && powerKw >= p.LimitBoundShare*float64(limitAmps)*p.KwPerAmp {
+	if limitAmps > 0 && powerKw >= p.LimitBoundShare*float64(limitAmps)*p.KwPerAmpBound {
 		return hi
 	}
 	return math.Min(hi, powerKw*p.DemandHeadroom)

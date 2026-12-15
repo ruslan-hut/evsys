@@ -98,10 +98,17 @@ type SitePower struct {
 	CapacityKwh    float64 `yaml:"capacity_kwh"`     // battery capacity, 430
 	MaxDischargeKw float64 `yaml:"max_discharge_kw"` // battery inverter ceiling, 280
 	KwPerAmp       float64 `yaml:"kw_per_amp"`       // 0.693
-	MinAmps        int     `yaml:"min_amps"`         // per session, 10
-	MaxAmps        int     `yaml:"max_amps"`         // per session, 150
-	IntervalS      int     `yaml:"interval_s"`       // recalculation period, 30
-	PollS          int     `yaml:"poll_s"`           // gok-cs poll period, 10
+	// KwPerAmpBound: kW per ampere a car takes when held by its limit, for
+	// telling a held session from one that takes less by choice, 0.62 (P-198).
+	KwPerAmpBound float64 `yaml:"kw_per_amp_bound"`
+	// TrialUpAfterS: a session below its fair share this many seconds, with
+	// room in the budget, gets its share on trial, at most once per period,
+	// 300 (P-198).
+	TrialUpAfterS int `yaml:"trial_up_after_s"`
+	MinAmps       int `yaml:"min_amps"`   // per session, 10
+	MaxAmps       int `yaml:"max_amps"`   // per session, 150
+	IntervalS     int `yaml:"interval_s"` // recalculation period, 30
+	PollS         int `yaml:"poll_s"`     // gok-cs poll period, 10
 	// GateChargeHoldS: the battery charging while the site imports blocks the
 	// discharge only after this many seconds in a row, 90 (P-166).
 	GateChargeHoldS int `yaml:"gate_charge_hold_s"`

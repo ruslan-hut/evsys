@@ -61,7 +61,11 @@ type siteController struct {
 	blockReason  string
 
 	// The rest is only touched by rebalanceSite, under the balancer lock.
-	lastChange   map[int]time.Time // transaction id -> last limit sent
+	lastChange map[int]time.Time // transaction id -> last limit sent
+	// belowSince: since when a session has been kept below its fair share
+	// with room in the budget; trialAt: when it was last raised on trial.
+	belowSince   map[int]time.Time
+	trialAt      map[int]time.Time
 	lastMode     string
 	lastBelowMin bool
 	sessionsKey  string
@@ -76,6 +80,8 @@ func newSiteController(locationId string, params SiteParams, client siteFetcher,
 		now:        now,
 		gate:       newDischargeGate(),
 		lastChange: make(map[int]time.Time),
+		belowSince: make(map[int]time.Time),
+		trialAt:    make(map[int]time.Time),
 	}
 }
 
@@ -321,6 +327,20 @@ type siteSession struct {
 	connector *entity.Connector
 	powerKw   float64
 	known     bool
+	trial     bool
+}
+
+// sessionEnded reports a connector whose session the charge point has already
+// ended, while its StopTransaction is still on the way: a profile sent there is
+// refused (12-10, Finishing, 11 A Rejected) and the car draws nothing more.
+// Statuses not listed, the 2.0.1 Occupied and a status not yet known included,
+// still get their limit.
+func sessionEnded(status string) bool {
+	switch status {
+	case "Finishing", "Available", "Unavailable", "Faulted", "Reserved":
+		return true
+	}
+	return false
 }
 
 // rebalanceSite replaces the slot assignment for a location under the dynamic
@@ -343,6 +363,9 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 						lb.log.FeatureEvent(featureName, chp.Id, fmt.Sprintf("error updating connector: %s", err))
 					}
 				}
+				continue
+			}
+			if sessionEnded(connector.Status) {
 				continue
 			}
 			s := siteSession{connector: connector}
@@ -372,9 +395,11 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 		site.sessionsKey = key
 		site.settleUntil = now.Add(2 * p.Poll)
 	}
-	for tx := range site.lastChange {
-		if !containsInt(ids, tx) {
-			delete(site.lastChange, tx)
+	for _, m := range []map[int]time.Time{site.lastChange, site.belowSince, site.trialAt} {
+		for tx := range m {
+			if !containsInt(ids, tx) {
+				delete(m, tx)
+			}
 		}
 	}
 
@@ -415,6 +440,7 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 	for i, s := range sessions {
 		demands[i] = sessionDemandKw(s.powerKw, s.known, s.connector.CurrentPowerLimit, p)
 	}
+	site.trialUp(sessions, demands, budget.Kw, now)
 	shares := waterfill(demands, budget.Kw, lo, hi)
 	belowMin := belowMinimum(len(sessions), budget.Kw, lo)
 
@@ -478,9 +504,15 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 			PreviousAmps:  current,
 			Amps:          next,
 			Changed:       change,
+			Trial:         s.trial,
 		})
 		if !change {
 			continue
+		}
+		if s.trial && next > current {
+			lb.log.FeatureEvent(featureName, connector.ChargePointId, fmt.Sprintf(
+				"connector %d below its share for %s at %d A, %.1f kW: trial raise to %d A",
+				connector.Id, p.TrialUpAfter, current, s.powerKw, next))
 		}
 		changes++
 		site.lastChange[tx] = now
@@ -507,12 +539,67 @@ func (lb *LoadBalancer) rebalanceSite(site *siteController, location *entity.Loc
 	}
 }
 
+// trialUp gives its fair share, on trial, to a session the budget would allow
+// more but whose own reading keeps it low (P-198). A car that dropped its power
+// once is limited to that power plus headroom, and under the lower limit may
+// never show it wants more. Kept below its share for TrialUpAfter, its demand
+// is counted as unknown for TrialHold, so it is raised by the usual rules; if
+// it does not take more, its reading brings the limit back down after that,
+// and TrialUpAfter below its share starts over. Demands of sessions on trial are
+// set to the ceiling in place.
+func (s *siteController) trialUp(sessions []siteSession, demands []float64, budgetKw float64, now time.Time) {
+	p := s.params
+	lo := float64(p.MinAmps) * p.KwPerAmp
+	hi := float64(p.MaxAmps) * p.KwPerAmp
+	for i := range sessions {
+		tx := sessions[i].connector.CurrentTransactionId
+		if at, ok := s.trialAt[tx]; ok && now.Sub(at) < p.TrialHold {
+			demands[i] = hi
+			sessions[i].trial = true
+		}
+	}
+	for i := range sessions {
+		ss := &sessions[i]
+		tx := ss.connector.CurrentTransactionId
+		current := ss.connector.CurrentPowerLimit
+		if ss.trial || demands[i] >= hi || current <= 0 {
+			delete(s.belowSince, tx)
+			continue
+		}
+		// the share this session would get if it wanted everything
+		probe := append([]float64(nil), demands...)
+		probe[i] = hi
+		fair := ampsFor(waterfill(probe, budgetKw, lo, hi)[i], p)
+		if fair-current < p.StepUpAmps {
+			delete(s.belowSince, tx)
+			continue
+		}
+		since, ok := s.belowSince[tx]
+		if !ok {
+			s.belowSince[tx] = now
+			continue
+		}
+		// belowSince is dropped at a trial and while it holds, so the next
+		// trial is at least TrialHold + TrialUpAfter later
+		if now.Sub(since) < p.TrialUpAfter {
+			continue
+		}
+		s.trialAt[tx] = now
+		delete(s.belowSince, tx)
+		demands[i] = hi
+		ss.trial = true
+	}
+}
+
 func (lb *LoadBalancer) journal(d *entity.SitePowerDecision) {
 	parts := make([]string, 0, len(d.Sessions))
 	for _, s := range d.Sessions {
 		mark := ""
 		if s.Changed {
 			mark = "*"
+		}
+		if s.Trial {
+			mark += "~"
 		}
 		parts = append(parts, fmt.Sprintf("%s/%d %.1fkW→%dA%s", s.ChargePointId, s.ConnectorId, s.PowerKw, s.Amps, mark))
 	}

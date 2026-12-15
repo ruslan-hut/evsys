@@ -466,16 +466,34 @@ func (m *MongoDB) UpdateConnector(connector *entity.Connector) error {
 	defer m.disconnect(connection)
 
 	filter := bson.D{{"connector_id", connector.Id}, {"charge_point_id", connector.ChargePointId}}
-	update := bson.M{"$set": bson.M{
-		"status":                 connector.Status,
-		"status_time":            connector.StatusTime,
-		"state":                  connector.State,
-		"info":                   connector.Info,
-		"error_code":             connector.ErrorCode,
-		"vendor_id":              connector.VendorId,
-		"current_transaction_id": connector.CurrentTransactionId,
-		"current_power_limit":    connector.CurrentPowerLimit,
-	}}
+	lit := func(v interface{}) bson.M { return bson.M{"$literal": v} }
+	// The connector the system handler holds in memory never learns the limit
+	// the load balancer sets: the balancer writes current_power_limit on its
+	// own copy, read from the database. A zero here for the transaction that
+	// is already on record is that stale value, not a clearing, and writing it
+	// made every StatusNotification of a running session erase its limit, so
+	// the next rebalance sent a new one past the hysteresis (P-198, 12 -> 11 A
+	// on Finishing). The limit is cleared when the connector is released or
+	// takes another transaction, and set by UpdateConnectorCurrentPower.
+	keepLimit := connector.CurrentPowerLimit == 0 && connector.CurrentTransactionId >= 0
+	powerLimit := interface{}(lit(connector.CurrentPowerLimit))
+	if keepLimit {
+		powerLimit = bson.M{"$cond": bson.A{
+			bson.M{"$eq": bson.A{"$current_transaction_id", lit(connector.CurrentTransactionId)}},
+			bson.M{"$ifNull": bson.A{"$current_power_limit", 0}},
+			0,
+		}}
+	}
+	update := mongo.Pipeline{{{"$set", bson.M{
+		"status":                 lit(connector.Status),
+		"status_time":            lit(connector.StatusTime),
+		"state":                  lit(connector.State),
+		"info":                   lit(connector.Info),
+		"error_code":             lit(connector.ErrorCode),
+		"vendor_id":              lit(connector.VendorId),
+		"current_transaction_id": lit(connector.CurrentTransactionId),
+		"current_power_limit":    powerLimit,
+	}}}}
 	collection := connection.Database(m.database).Collection(collectionConnectors)
 	_, err = collection.UpdateOne(m.ctx, filter, update)
 	if err != nil {

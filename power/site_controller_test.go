@@ -789,3 +789,149 @@ func TestSitePowerGridChargeHeld(t *testing.T) {
 		}
 	})
 }
+
+// p198Step advances the clock, reports the session's power and a site frame
+// with plenty of battery, and runs the timer recalculation.
+func (f *siteFixture) p198Step(advance time.Duration, tx int, watts int) int {
+	f.clock.advance(advance)
+	f.meter.set(tx, watts, f.clock.now())
+	f.reading(SiteReading{Soc: 94.5, BatteryW: float64(watts), LoadW: float64(watts)})
+	f.lb.rebalanceSiteById(f.site, "timer")
+	return lastLimit(f.server, tx)
+}
+
+// P-198, 5533 (PE00001 B, 12-10): the car dropped to 7.8 kW and got 12 A; under
+// 12 A it took 7.2-7.5 kW, short of 90 % of 12 x 0.693, so its demand stayed
+// "known" and the limit never rose. With the bound at 0.62 kW/A it is held by
+// its limit and is raised after UpEvery.
+func TestSitePowerHeldAtLowLimitIsRaised(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	f.gateOpen(94.5)
+	c := f.connectors[0]
+	c.CurrentTransactionId, c.CurrentPowerLimit, c.Status = 5533, 12, "Charging"
+	f.site.lastChange[5533] = f.clock.now()
+
+	if got := f.p198Step(30*time.Second, 5533, 7200); got != 0 {
+		t.Fatalf("limit changed within UpEvery: %v", txProfileLimits(f.server, 5533))
+	}
+	if got := f.p198Step(90*time.Second, 5533, 7200); got != 150 {
+		t.Fatalf("limit %d A after UpEvery, want 150 A: %v", got, txProfileLimits(f.server, 5533))
+	}
+}
+
+// A session the car keeps below its limit by choice is given its share on
+// trial once it has been below it TrialUpAfter; a car that does not take more
+// goes back down once TrialHold is over, and is not tried again before
+// TrialUpAfter has passed since the trial.
+func TestSitePowerTrialRaise(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	f.gateOpen(94.5)
+	c := f.connectors[0]
+	c.CurrentTransactionId, c.CurrentPowerLimit, c.Status = 9, 12, "Charging"
+	f.site.lastChange[9] = f.clock.now()
+
+	// 5 kW under 12 A: the car's choice, 5.5 kW -> 10 A, less than 5 A down;
+	// first seen below its share at the first step, 5 minutes from there
+	for i := 0; i < 10; i++ {
+		if got := f.p198Step(30*time.Second, 9, 5000); got != 0 {
+			t.Fatalf("step %d: limit sent before TrialUpAfter: %v", i, txProfileLimits(f.server, 9))
+		}
+	}
+	got := f.p198Step(30*time.Second, 9, 5000)
+	if got != 150 {
+		t.Fatalf("no trial raise after TrialUpAfter: %v", txProfileLimits(f.server, 9))
+	}
+	f.log.waitForEvent(t, "trial raise to 150 A")
+	trial := f.clock.now()
+	// held for TrialHold even though the car still takes 5 kW
+	if got := f.p198Step(90*time.Second, 9, 5000); got != 150 {
+		t.Fatalf("trial dropped within TrialHold: %v", txProfileLimits(f.server, 9))
+	}
+	// the car did not take more: down by the usual rule
+	if got := f.p198Step(30*time.Second, 9, 5000); got != 10 {
+		t.Fatalf("limit %d A after a failed trial, want 10 A: %v", got, txProfileLimits(f.server, 9))
+	}
+	sent := len(txProfileLimits(f.server, 9))
+	for f.clock.now().Sub(trial) < 5*time.Minute-30*time.Second {
+		f.p198Step(30*time.Second, 9, 5000)
+	}
+	if n := len(txProfileLimits(f.server, 9)); n != sent {
+		t.Fatalf("tried again within TrialUpAfter: %v", txProfileLimits(f.server, 9))
+	}
+	// below its share since the drop, five minutes later it is tried again
+	for i := 0; i < 12 && lastLimit(f.server, 9) == 10; i++ {
+		f.p198Step(30*time.Second, 9, 5000)
+	}
+	if got := lastLimit(f.server, 9); got != 150 {
+		t.Fatalf("no second trial: %v", txProfileLimits(f.server, 9))
+	}
+}
+
+// A trial the car takes up stays: 60 kW at 150 A is known demand of 66 kW,
+// 95 A, and the next trial waits for the session to fall below its share again.
+func TestSitePowerTrialTaken(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	f.gateOpen(94.5)
+	c := f.connectors[0]
+	c.CurrentTransactionId, c.CurrentPowerLimit, c.Status = 9, 12, "Charging"
+	f.site.lastChange[9] = f.clock.now()
+	for i := 0; i < 11; i++ {
+		f.p198Step(30*time.Second, 9, 5000)
+	}
+	if got := lastLimit(f.server, 9); got != 150 {
+		t.Fatalf("no trial raise: %v", txProfileLimits(f.server, 9))
+	}
+	for i := 0; i < 5; i++ {
+		f.p198Step(30*time.Second, 9, 60000)
+	}
+	if got := lastLimit(f.server, 9); got != 95 {
+		t.Fatalf("limit %d A after the car took 60 kW, want 95 A: %v", got, txProfileLimits(f.server, 9))
+	}
+}
+
+// No trial when the budget has no room: the share is the minimum anyway.
+func TestSitePowerNoTrialWithoutBudget(t *testing.T) {
+	f := newSiteFixture(t, 1)
+	c := f.connectors[0]
+	c.CurrentTransactionId, c.CurrentPowerLimit, c.Status = 9, 12, "Charging"
+	f.site.lastChange[9] = f.clock.now()
+	for i := 0; i < 30; i++ { // 15 minutes
+		f.clock.advance(30 * time.Second)
+		f.meter.set(9, 5000, f.clock.now())
+		// floor SoC, no discharge; 92 kW the sessions do not explain
+		f.reading(SiteReading{Soc: 8, LoadW: 97000, GridImportW: 97000})
+		f.lb.rebalanceSiteById(f.site, "timer")
+	}
+	if limits := txProfileLimits(f.server, 9); len(limits) != 0 {
+		t.Fatalf("limits sent without room in the budget: %v", limits)
+	}
+	if len(f.site.trialAt) != 0 {
+		t.Fatalf("trial without room in the budget: %v", f.site.trialAt)
+	}
+}
+
+// 12-10 06:39:14Z: the session was Finishing, its StopTransaction 3 s away, and
+// the timer sent it 11 A, which the charge point refused. A connector whose
+// session has ended gets no profile.
+func TestSitePowerSkipsEndedSession(t *testing.T) {
+	for _, status := range []string{"Finishing", "Available", "Faulted"} {
+		t.Run(status, func(t *testing.T) {
+			f := newSiteFixture(t, 2)
+			f.gateOpen(94.5)
+			ended, running := f.connectors[0], f.connectors[1]
+			ended.CurrentTransactionId, ended.CurrentPowerLimit, ended.Status = 5533, 12, status
+			running.CurrentTransactionId, running.Status = 5534, "Charging"
+			f.meter.set(5533, 7500, f.clock.now())
+			f.lb.rebalanceSiteById(f.site, "timer")
+			if limits := txProfileLimits(f.server, 5533); len(limits) != 0 {
+				t.Fatalf("profile sent to a %s connector: %v", status, limits)
+			}
+			if got := lastLimit(f.server, 5534); got != 150 {
+				t.Fatalf("running session got %d A, want 150 A", got)
+			}
+			if ended.CurrentPowerLimit != 12 {
+				t.Fatalf("ended connector's limit changed to %d", ended.CurrentPowerLimit)
+			}
+		})
+	}
+}
