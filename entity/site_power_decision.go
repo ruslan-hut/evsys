@@ -50,4 +50,7 @@ type SitePowerSession struct {
 	PreviousAmps  int     `json:"previous_amps" bson:"previous_amps"`
 	Amps          int     `json:"amps" bson:"amps"`
 	Changed       bool    `json:"changed" bson:"changed"`
+	// Trial: the session's demand is counted as unknown for a trial raise
+	// (P-198).
+	Trial bool `json:"trial,omitempty" bson:"trial,omitempty"`
 }

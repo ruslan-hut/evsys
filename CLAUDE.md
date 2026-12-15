@@ -363,12 +363,21 @@ When adding new OCPP features:
   on session events, and changes limits of running sessions: down at once, up
   after 2 min and by 10 A. No fresh data means the safe budget. Decisions go to
   the feature log and the `site_power_log` collection. Session power comes from
-  `SystemHandler.SessionPower` (lastMeter, guarded by `meterMux`)
+  `SystemHandler.SessionPower` (lastMeter, guarded by `meterMux`).
+  A session is "held by its limit" (demand unknown, may get up to the ceiling)
+  when it draws ≥ 0.9 × limit × `KwPerAmpBound` (0.62, what cars really take
+  per A); `KwPerAmp` 0.693 stays for the budget and the limits. A session kept
+  below its fair share for `TrialUpAfter` is raised to it on trial (P-198).
+  Connectors in Finishing/Available/Faulted/Unavailable/Reserved get no profile
 - Updates sent via `SetChargingProfile` OCPP command
 - A limit is not in force until the charge point accepts it. `current_power_limit`
   is written when the request is queued; the answer lands later in
   `connectors.last_profile`, and `Connector.LimitRefused()` is how the balancer
   reinstalls one that was refused
+- The balancer works on connectors read from the database; the system handler's
+  in-memory connectors never learn the limit. `UpdateConnector` therefore keeps
+  the stored `current_power_limit` when given 0 for the transaction already on
+  record; it clears it only on release or a new transaction (P-198)
 
 ### Adding Event Handlers
 

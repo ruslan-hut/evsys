@@ -353,6 +353,15 @@ func TestSessionDemand(t *testing.T) {
 		{"held by its limit", 59, true, 86, hi},
 		{"no limit yet", 40, true, 0, 44},
 		{"headroom capped at ceiling", 100, true, 0, hi},
+		// P-198, 5533: at 12 A the car takes 0.60-0.62 kW/A, below 90 % of
+		// 12 x 0.693 but held by the limit all the same
+		{"5533: 7.2 kW at 12 A", 7.2, true, 12, hi},
+		{"5533: 7.5 kW at 12 A", 7.5, true, 12, hi},
+		{"just over the bound, 0.9 x 12 x 0.62 = 6.696", 6.7, true, 12, hi},
+		{"clearly below a 12 A limit", 5, true, 12, 5.5},
+		// the bound must not turn a car that takes little into an unknown one
+		{"30 kW at 150 A stays known", 30, true, 150, 33},
+		{"80 kW at 150 A stays known", 80, true, 150, 88},
 	}
 	for _, c := range cases {
 		if got := sessionDemandKw(c.power, c.known, c.limitA, p); !near(got, c.want, 1e-9) {

@@ -74,9 +74,11 @@ site_power:
     capacity_kwh: 430
     max_discharge_kw: 280
     kw_per_amp: 0.693
+    kw_per_amp_bound: 0.62   # what a car takes per A when held by its limit; only tells "held" from "its choice"
     min_amps: 10
     max_amps: 150
     interval_s: 30
     poll_s: 10
     gate_charge_hold_s: 90   # battery charging while importing blocks the discharge after this long
     gate_alert_delay_s: 180  # "discharge NOT allowed" is alerted only once the block is this old
+    trial_up_after_s: 300    # below its share this long with room in the budget: raised to its share on trial
