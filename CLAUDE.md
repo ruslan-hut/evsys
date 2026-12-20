@@ -201,7 +201,7 @@ Tariff (OCPI standard)
 - ChargePoint belongs to Location (load balancing is scoped to a location)
 - Connector belongs to ChargePoint (tracks current transaction)
 - Transaction links User, ChargePoint, Connector, and billing entities
-- PaymentPlan can be user-specific or location-specific with time range validation
+- PaymentPlan is the user's own or the default, with an optional time window
 
 ### Transaction Lifecycle
 
@@ -214,7 +214,7 @@ Implemented in `server/system_handler.go`:
 2. **Start Transaction** (`OnStartTransaction`):
    - Generates transaction ID (UUID)
    - Validates connector availability
-   - Assigns PaymentPlan (user-specific > location-specific > default, with time-range matching)
+   - Assigns PaymentPlan (see "Rule: payment plan and price")
    - Calls `BillingService.OnTransactionStart`
    - Triggers power manager for load balancing
    - Sends events to listeners (Telegram, OCPI)
@@ -340,14 +340,39 @@ When adding new OCPP features:
 - Entity definitions in `/entity` package
 - Database operations via `internal.Database` interface methods
 - State updates require mutex locks (see `ChargePointState` usage)
-- Always validate time ranges when working with PaymentPlan (use `IsInRange()` method)
+- PaymentPlan windows: `IsCurrentTimeRange(now)`, with now in the configured time zone
 
 ### Working with Billing
 
-- Payment plan selection logic in `server/system_handler.go:selectPaymentPlan()`
-- Price calculations in `billing/billing_service.go`
+- Plan selection and price in `billing/affleck.go`
 - New tariff structures should follow OCPI 2.2.1 specification
 - Payment processing is async via `billing/payment.go` worker
+
+### Rule: payment plan and price
+
+The same text stands in the CLAUDE.md of evsys and evsys-back; change both.
+
+- A tag with no username gets no plan and `payment_amount` 0 (CC terminal
+  sessions are paid on the terminal).
+- Otherwise the user's own active plan, if now is inside its window; else the
+  default plan, read from the database at every start. There is no plan per
+  location.
+- The window (`start_time` / `end_time`, "15:04") is wall-clock time in
+  `time_zone` from the config (Europe/Madrid on prod, `vars.TIME_ZONE` in both
+  repos; the two services must agree). No start and end - always; only one -
+  never; start after end runs past midnight; both ends inclusive.
+- Price in cents, each part rounded down: the first 60 minutes carry no hourly
+  part, after that whole minutes × `price_per_hour` / 60; plus Wh consumed ×
+  `price_per_kwh` / 1000, a negative meter difference counting as 0 (evsys
+  `billing.price`). The tests pin the current values; changing the formula or
+  the rounding is the owner's decision.
+- evsys picks the plan once, at session start (`Affleck.choosePaymentPlan`);
+  evsys-back repeats the pick in `Core.startsFree` to decide whether a card is
+  needed. evsys `TestChoosePaymentPlanMadridWindow` and evsys-back
+  `TestStartsFreeMadridWindow` use the same instants; keep them in step.
+- `time_zone` is shared with other uses on purpose (evsys logs, evsys-back
+  nothing else as of P-273) rather than a separate plan key: one value to keep
+  equal across the two services, not two.
 
 ### Working with Load Balancing
 

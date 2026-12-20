@@ -4,6 +4,7 @@ import (
 	"evsys/entity"
 	"evsys/internal"
 	"fmt"
+	"time"
 )
 
 type Database interface {
@@ -13,13 +14,15 @@ type Database interface {
 }
 
 type Affleck struct {
-	database    Database
-	logger      internal.LogHandler
-	defaultPlan *entity.PaymentPlan
+	database Database
+	logger   internal.LogHandler
+	location *time.Location
+	now      func() time.Time
 }
 
-func NewAffleck() *Affleck {
-	return &Affleck{}
+// NewAffleck returns the billing service; plan time windows are read in location.
+func NewAffleck(location *time.Location) *Affleck {
+	return &Affleck{location: location, now: time.Now}
 }
 
 func (a *Affleck) SetDatabase(database Database) {
@@ -42,27 +45,9 @@ func (a *Affleck) OnTransactionFinished(transaction *entity.Transaction) error {
 	if transaction.Plan == nil {
 		return nil
 	}
-
-	// price in cents per hour
-	pricePerHour := transaction.Plan.PricePerHour
-	// price in cents per kW
-	pricePerKw := transaction.Plan.PricePerKwh
-
-	// consumed minutes, minus 1 hour for the first hour
-	duration := transaction.TimeStop.Sub(transaction.TimeStart).Minutes() - 60
-	// consumed Watts
-	consumed := transaction.MeterStop - transaction.MeterStart
-
-	price := 0
-	if duration > 0 {
-		price = int(duration) * pricePerHour / 60
-	}
-	if consumed > 0 {
-		price = price + consumed*pricePerKw/1000
-	}
-
-	transaction.PaymentAmount = price
-
+	transaction.PaymentAmount = price(transaction.Plan,
+		transaction.TimeStop.Sub(transaction.TimeStart),
+		transaction.MeterStop-transaction.MeterStart)
 	return nil
 }
 
@@ -72,27 +57,28 @@ func (a *Affleck) OnMeterValue(transaction *entity.Transaction, meterValue *enti
 	if transaction.Plan == nil {
 		return nil
 	}
-
-	// price in cents per hour
-	pricePerHour := transaction.Plan.PricePerHour
-	// price in cents per kW
-	pricePerKw := transaction.Plan.PricePerKwh
-
-	// consumed minutes, minus 1 hour for the first hour
-	duration := meterValue.Time.Sub(transaction.TimeStart).Minutes() - 60
-	// consumed Watts (meter value format is consistent across versions after adapter conversion)
-	consumed := meterValue.Value - transaction.MeterStart
-
-	price := 0
-	if duration > 0 {
-		price = int(duration) * pricePerHour / 60
-	}
-	if consumed > 0 {
-		price = price + consumed*pricePerKw/1000
-	}
-
-	meterValue.Price = price
+	meterValue.Price = price(transaction.Plan,
+		meterValue.Time.Sub(transaction.TimeStart),
+		meterValue.Value-transaction.MeterStart)
 	return nil
+}
+
+// price returns the cost in cents of a session that has run for elapsed and
+// consumed consumedWh. The first hour is free of the hourly part; whole minutes
+// past it cost price_per_hour/60 each, energy costs price_per_kwh per 1000 Wh.
+// Both parts are rounded down.
+func price(plan *entity.PaymentPlan, elapsed time.Duration, consumedWh int) int {
+	if plan == nil {
+		return 0
+	}
+	amount := 0
+	if minutes := elapsed.Minutes() - 60; minutes > 0 {
+		amount = int(minutes) * plan.PricePerHour / 60
+	}
+	if consumedWh > 0 {
+		amount += consumedWh * plan.PricePerKwh / 1000
+	}
+	return amount
 }
 
 func (a *Affleck) choosePaymentPlan(transaction *entity.Transaction) error {
@@ -106,14 +92,11 @@ func (a *Affleck) choosePaymentPlan(transaction *entity.Transaction) error {
 		return nil
 	}
 	plan, _ := a.database.GetUserPaymentPlan(transaction.Username)
-	if plan != nil && plan.IsCurrentTimeRange() {
+	if plan != nil && plan.IsCurrentTimeRange(a.now().In(a.location)) {
 		transaction.Plan = plan
 		return nil
 	}
-	if a.defaultPlan == nil {
-		a.defaultPlan, _ = a.database.GetDefaultPaymentPlan()
-	}
-	transaction.Plan = a.defaultPlan
+	transaction.Plan, _ = a.database.GetDefaultPaymentPlan()
 	if transaction.Plan == nil {
 		return fmt.Errorf("no payment plan for %s", transaction.Username)
 	}

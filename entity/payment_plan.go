@@ -13,8 +13,11 @@ type PaymentPlan struct {
 	EndTime      string `json:"end_time" bson:"end_time"`
 }
 
-// IsCurrentTimeRange determines if the current time falls within the specified start and end time of the PaymentPlan.
-func (p *PaymentPlan) IsCurrentTimeRange() bool {
+// IsCurrentTimeRange reports whether the plan applies at now: no start and
+// end time - always; only one of them - never; a window may run past midnight.
+// The window is wall-clock time in now's location, so the caller passes now in
+// the plan time zone (time_zone in the config, Europe/Madrid on prod).
+func (p *PaymentPlan) IsCurrentTimeRange(now time.Time) bool {
 	// if start and end time are not specified, then the plan is always active
 	if p.StartTime == "" && p.EndTime == "" {
 		return true
@@ -23,7 +26,6 @@ func (p *PaymentPlan) IsCurrentTimeRange() bool {
 	if p.StartTime == "" || p.EndTime == "" {
 		return false
 	}
-	now := time.Now()
 	current := now.Hour()*60 + now.Minute()
 
 	start, e1 := time.Parse("15:04", p.StartTime)

@@ -504,11 +504,11 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	cs.featureRegistry = common.GetGlobalRegistry()
 	cs.routingEnabled = false // Default: use legacy routing for backward compatibility
 
-	log.Println("set time zone to " + conf.TimeZone)
-	location, err := time.LoadLocation("Europe/Madrid")
+	location, err := time.LoadLocation(conf.TimeZone)
 	if err != nil {
-		return cs, fmt.Errorf("time zone initialization failed: %s", err)
+		return cs, fmt.Errorf("time zone %q: %w", conf.TimeZone, err)
 	}
+	log.Println("time zone " + location.String())
 	cs.location = location
 	var database *internal.MongoDB
 
@@ -544,7 +544,7 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	cs.logger = logService
 
 	// billing
-	affleck := billing.NewAffleck()
+	affleck := billing.NewAffleck(location)
 	affleck.SetLogger(logService)
 	if database != nil {
 		affleck.SetDatabase(database)
