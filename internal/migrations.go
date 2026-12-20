@@ -27,6 +27,7 @@ const (
 	MigrationTriggerMessage    = 2 // Enable meter value triggering on existing charge points
 	MigrationStuckTransactions = 3 // Close transactions abandoned before the sweeper was fixed
 	MigrationWebhooks          = 4 // Indexes for webhook subscribers and outbox
+	MigrationTransactionIdKey  = 5 // Unique transaction_id on transactions
 
 	// webhookDeliveredTTL is how long delivered outbox documents are kept before Mongo
 	// removes them. Failed documents have no delivered_at and are kept for inspection.
@@ -75,6 +76,12 @@ func GetMigrations() []Migration {
 			Description: "Create indexes for webhook subscribers and outbox",
 			Up:          migrationWebhooksUp,
 			Down:        migrationWebhooksDown,
+		},
+		{
+			Version:     MigrationTransactionIdKey,
+			Description: "Create the unique transaction_id index on transactions",
+			Up:          migrationTransactionIdKeyUp,
+			Down:        migrationTransactionIdKeyDown,
 		},
 	}
 }
@@ -553,5 +560,38 @@ func migrationWebhooksDown(ctx context.Context, db *mongo.Database) error {
 	_, _ = db.Collection("webhook_outbox").Indexes().DropOne(ctx, "delivered_at_ttl")
 
 	log.Println("Rollback completed successfully")
+	return nil
+}
+
+// transactionIdIndex is the name Mongo gives {transaction_id: 1} by default, and the name of the
+// index production already carries, created by hand before this migration existed.
+const transactionIdIndex = "transaction_id_1"
+
+// migrationTransactionIdKeyUp creates the unique index on transactions.transaction_id. Ids come
+// from a counter in memory, and the index is what makes a duplicate fail the insert instead of
+// creating a second session under the same id. Where the index already exists with the same
+// specification, as on production, CreateOne does nothing.
+func migrationTransactionIdKeyUp(ctx context.Context, db *mongo.Database) error {
+	log.Println("Running migration: Create unique transaction_id index")
+
+	_, err := db.Collection(collectionTransactions).Indexes().CreateOne(
+		ctx,
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "transaction_id", Value: 1}},
+			Options: options.Index().SetName(transactionIdIndex).SetUnique(true),
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create transactions transaction_id index: %w", err)
+	}
+
+	log.Println("Migration completed successfully")
+	return nil
+}
+
+// migrationTransactionIdKeyDown leaves the index in place: production had it before the migration,
+// and dropping it would remove the only guard against a duplicate id.
+func migrationTransactionIdKeyDown(_ context.Context, _ *mongo.Database) error {
+	log.Println("Rolling back migration 005: transaction_id index is kept")
 	return nil
 }

@@ -48,6 +48,12 @@ every layer before considering the change done:
 4. `~/projects/evsys-front/src/app/models/` - the TypeScript model
 5. The component template, if the value should actually be displayed
 
+A field added to `entity.Transaction` must also go into `transactionOwnFields`
+(`internal/mongo.go`): transaction writes use that explicit `$set` list, and
+`TestTransactionOwnFieldsCoverEntity` fails until it is there. `payment_order`,
+`payment_billed`, `payment_error`, `payment_orders` and `payment_method` are
+written by evsys-back only; evsys never writes them back.
+
 Write a migration under `/migrations` when existing documents need the field
 backfilled. A missing field decodes as the zero value, and for a bool that
 means a feature silently switches off on every pre-existing document.

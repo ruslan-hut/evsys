@@ -1036,21 +1036,78 @@ func (m *MongoDB) AddTransaction(transaction *entity.Transaction) error {
 	return err
 }
 
+// UpdateTransaction writes the fields evsys owns to the stored transaction, whatever state it is in.
+// OnStopTransaction relies on that to replace a close the system made itself.
 func (m *MongoDB) UpdateTransaction(transaction *entity.Transaction) error {
+	_, err := m.updateTransaction(bson.D{{"transaction_id", transaction.Id}}, transaction)
+	return err
+}
+
+// FinishOpenTransaction writes the fields evsys owns only while the stored transaction is still
+// open, and reports whether it was. A system close works from a copy read earlier, and a
+// StopTransaction landing in between must not be overwritten with the system's figures.
+func (m *MongoDB) FinishOpenTransaction(transaction *entity.Transaction) (bool, error) {
+	filter := bson.D{{"transaction_id", transaction.Id}, {"is_finished", false}}
+	return m.updateTransaction(filter, transaction)
+}
+
+func (m *MongoDB) updateTransaction(filter bson.D, transaction *entity.Transaction) (bool, error) {
 	connection, err := m.connect()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer m.disconnect(connection)
 
-	filter := bson.D{{"transaction_id", transaction.Id}}
-	update := bson.M{"$set": transaction}
+	update := bson.D{{"$set", transactionOwnFields(transaction)}}
 	collection := connection.Database(m.database).Collection(collectionTransactions)
-	_, err = collection.UpdateOne(m.ctx, filter, update)
+	result, err := collection.UpdateOne(m.ctx, filter, update)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	return result.MatchedCount > 0, nil
+}
+
+// transactionOwnFields lists the transaction fields evsys writes. payment_order, payment_billed,
+// payment_error, payment_orders and payment_method belong to evsys-back, which stores payment
+// results there (refund_amount and debt among them, which evsys does not even decode); writing back
+// the copy read here would wipe whatever evsys-back stored after the read. Fields tagged omitempty
+// on the entity are left out when empty, as the whole-struct $set used to do.
+func transactionOwnFields(t *entity.Transaction) bson.D {
+	fields := bson.D{
+		{"session_id", t.SessionId},
+		{"is_finished", t.IsFinished},
+		{"connector_id", t.ConnectorId},
+		{"charge_point_id", t.ChargePointId},
+		{"id_tag", t.IdTag},
+		{"reservation_id", t.ReservationId},
+		{"meter_start", t.MeterStart},
+		{"meter_stop", t.MeterStop},
+		{"time_start", t.TimeStart},
+		{"time_stop", t.TimeStop},
+		{"reason", t.Reason},
+		{"id_tag_note", t.IdTagNote},
+		{"username", t.Username},
+		{"payment_amount", t.PaymentAmount},
+		{"meter_values", t.MeterValues},
+		{"user_tag", t.UserTag},
+		{"power_limit", t.PowerLimit},
+	}
+	if t.Plan != nil {
+		fields = append(fields, bson.E{"payment_plan", t.Plan})
+	}
+	if t.Tariff != nil {
+		fields = append(fields, bson.E{"tariff", t.Tariff})
+	}
+	if t.ProtocolVersion != "" {
+		fields = append(fields, bson.E{"protocol_version", t.ProtocolVersion})
+	}
+	if t.EvseId != nil {
+		fields = append(fields, bson.E{"evse_id", t.EvseId})
+	}
+	if len(t.Metadata) > 0 {
+		fields = append(fields, bson.E{"metadata", t.Metadata})
+	}
+	return fields
 }
 
 func (m *MongoDB) AddTransactionMeterValue(meterValue *entity.TransactionMeter) error {
