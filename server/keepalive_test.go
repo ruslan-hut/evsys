@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,7 +43,11 @@ func (l *eventLogger) Debug(m string) {
 	defer l.mu.Unlock()
 	l.events = append(l.events, m)
 }
-func (l *eventLogger) Error(_ string, _ error) {}
+func (l *eventLogger) Error(m string, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, fmt.Sprintf("%s: %v", m, err))
+}
 func (l *eventLogger) Warn(m string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -297,9 +302,8 @@ func TestWritePumpExitsWhenSendChannelCloses(t *testing.T) {
 	waitFor(t, "the connection to register", time.Second, func() bool { return registered(s, "CP1") })
 
 	s.pool.mutex.Lock()
-	client := s.pool.clients["CP1"]
+	s.pool.dropLocked(s.pool.clients["CP1"])
 	s.pool.mutex.Unlock()
-	close(client.send)
 
 	waitFor(t, "the write pump to stop", 2*time.Second, func() bool { return logger.has("write pump stopped") })
 	waitFor(t, "the connection to be unregistered", 2*time.Second, func() bool { return !registered(s, "CP1") })

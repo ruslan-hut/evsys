@@ -404,8 +404,9 @@ func (h *V201Handlers) OnStatusNotification(chargePointId string, request *avail
 		// Create connector if it doesn't exist
 		connector = entity.NewConnector(connectorId, chargePointId)
 		connector.EvseId = &evseId
-		state.connectors[connectorId] = connector
-		if h.systemHandler.database != nil {
+		var stored bool
+		connector, stored = h.systemHandler.storeConnector(state, connector)
+		if stored && h.systemHandler.database != nil {
 			_ = h.systemHandler.database.AddConnector(connector)
 		}
 	}
