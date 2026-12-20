@@ -12,7 +12,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime/debug"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -100,9 +103,14 @@ type WebSocket struct {
 	protocol       common.ProtocolVersion
 	messageHandler func(ws ocpp.WebSocket, data []byte) error
 	logger         internal.LogHandler
-	isClosed       bool
-	watchdog       internal.StatusHandler
-	mutex          sync.Mutex
+	// isClosed is set once by close; read from handlers on the read goroutine while a write may
+	// hold mutex for up to wsWriteWait, hence atomic rather than under mutex
+	isClosed atomic.Bool
+	// dropped marks a connection the pool has let go: its send channel is closed and it must never
+	// be registered again, or the next send to it panics. Guarded by pool.mutex.
+	dropped  bool
+	watchdog internal.StatusHandler
+	mutex    sync.Mutex
 	// pongSeen records that this charge point has answered a ping, which is what earns it the
 	// short silence window. Read and written only on the read goroutine: the pong handler runs
 	// inside ReadMessage, so no synchronisation is needed here.
@@ -116,11 +124,13 @@ type WebSocket struct {
 type Pool struct {
 	register   chan *WebSocket
 	unregister chan *WebSocket
-	clients    map[string]*WebSocket
-	send       chan *envelope
-	logger     internal.LogHandler
-	mutex      sync.Mutex
-	stop       chan struct{}
+	// clients is read by SendRequest callers (API, trigger, balancer) and written by the pool
+	// goroutine; every access is under mutex
+	clients map[string]*WebSocket
+	send    chan *envelope
+	logger  internal.LogHandler
+	mutex   sync.Mutex
+	stop    chan struct{}
 }
 
 func NewPool(logger internal.LogHandler) *Pool {
@@ -146,21 +156,49 @@ func (pool *Pool) Start() {
 		case client := <-pool.unregister:
 			pool.deleteClient(client)
 		case env := <-pool.send:
-			if client, ok := pool.clients[env.recipient]; ok {
-				data, err := env.getMessageData()
-				if err != nil {
-					pool.logger.Error("encode request:", err)
-					break
-				}
-				select {
-				case client.send <- data:
-				default:
-					close(client.send)
-					delete(pool.clients, client.id)
-				}
-				break
-			}
+			pool.deliver(env)
 		}
+	}
+}
+
+func (pool *Pool) deliver(env *envelope) {
+	data, err := env.getMessageData()
+	if err != nil {
+		pool.logger.Error("encode request:", err)
+		return
+	}
+	pool.mutex.Lock()
+	client, ok := pool.clients[env.recipient]
+	if !ok {
+		pool.mutex.Unlock()
+		return
+	}
+	overflow := false
+	select {
+	case client.send <- data:
+	default:
+		// a charge point that lets 256 messages pile up is not reading; drop the connection so it
+		// reconnects, rather than keep a socket nothing can be sent to
+		overflow = true
+		pool.dropLocked(client)
+	}
+	pool.mutex.Unlock()
+	// logged after unlocking: the logger can block on its writer, and every SendRequest caller
+	// waits on pool.mutex
+	if overflow {
+		pool.logger.FeatureEvent(featureNameWebSocket, client.id, "send buffer full: closing connection")
+	}
+}
+
+// dropLocked closes the client's send channel, which makes its write pump close the socket, and
+// takes it out of the pool. The caller holds pool.mutex.
+func (pool *Pool) dropLocked(client *WebSocket) {
+	if !client.dropped {
+		client.dropped = true
+		close(client.send)
+	}
+	if pool.clients[client.id] == client {
+		delete(pool.clients, client.id)
 	}
 }
 
@@ -172,39 +210,91 @@ func (pool *Pool) closeAllClients() {
 	pool.mutex.Lock()
 	defer pool.mutex.Unlock()
 	for _, client := range pool.clients {
-		close(client.send)
+		pool.dropLocked(client)
 	}
-	pool.clients = make(map[string]*WebSocket)
 	pool.logger.Debug("all websocket connections closed")
 }
 
 func (pool *Pool) checkAddClient(client *WebSocket) {
 	pool.mutex.Lock()
-	defer pool.mutex.Unlock()
-	if !pool.recipientAvailable(client.id) {
-		pool.clients[client.id] = client
-		pool.logger.FeatureEvent(featureNameWebSocket, client.id, fmt.Sprintf("registered new connection: total connections %v", len(pool.clients)))
+	if client.dropped || client.isClosed.Load() {
+		// a frame read just before the connection was dropped or replaced
+		pool.mutex.Unlock()
+		return
 	}
-	go client.watchdog.OnOnlineStatusChanged(client.id, true)
+	var events []string
+	current, ok := pool.clients[client.id]
+	if current != client {
+		if ok {
+			// the charge point reconnected: the old socket is closed so its pumps end, and its
+			// unregister finds the new connection in place and leaves it alone
+			events = append(events, "new connection replaces the existing one")
+			pool.dropLocked(current)
+		}
+		pool.clients[client.id] = client
+		events = append(events, fmt.Sprintf("registered new connection: total connections %v", len(pool.clients)))
+	}
+	pool.mutex.Unlock()
+	for _, e := range events {
+		pool.logger.FeatureEvent(featureNameWebSocket, client.id, e)
+	}
+	pool.notifyOnline(client, true)
 }
 
 func (pool *Pool) recipientAvailable(clientId string) bool {
-	for _, client := range pool.clients {
-		if client.id == clientId {
-			return true
-		}
-	}
-	return false
-}
-
-// delete client from pool
-func (pool *Pool) deleteClient(client *WebSocket) {
 	pool.mutex.Lock()
 	defer pool.mutex.Unlock()
-	if _, ok := pool.clients[client.id]; ok {
-		delete(pool.clients, client.id)
-		pool.logger.FeatureEvent(featureNameWebSocket, client.id, fmt.Sprintf("unregistered: total connections %v", len(pool.clients)))
+	_, ok := pool.clients[clientId]
+	return ok
+}
+
+func (pool *Pool) clientIds() []string {
+	pool.mutex.Lock()
+	defer pool.mutex.Unlock()
+	ids := make([]string, 0, len(pool.clients))
+	for id := range pool.clients {
+		ids = append(ids, id)
 	}
+	return ids
+}
+
+// deleteClient removes the connection from the pool and reports the charge point offline, unless
+// the charge point has already reconnected: the entry under its id then belongs to the new
+// connection and the charge point is still online.
+func (pool *Pool) deleteClient(client *WebSocket) {
+	pool.mutex.Lock()
+	current, ok := pool.clients[client.id]
+	pool.dropLocked(client)
+	if ok && current != client {
+		pool.mutex.Unlock()
+		return
+	}
+	total := len(pool.clients)
+	pool.mutex.Unlock()
+	if ok {
+		pool.logger.FeatureEvent(featureNameWebSocket, client.id, fmt.Sprintf("unregistered: total connections %v", total))
+	}
+	pool.notifyOnline(client, false)
+}
+
+func (pool *Pool) notifyOnline(client *WebSocket, isOnline bool) {
+	if client.watchdog == nil {
+		return
+	}
+	go safely(pool.logger, "online status of "+client.id, func() {
+		client.watchdog.OnOnlineStatusChanged(client.id, isOnline)
+	})
+}
+
+// safely runs fn and turns a panic into a logged error, so a fault in handling one charge point's
+// event does not take the process, and every other charge point with it, down.
+func safely(logger internal.LogHandler, what string, fn func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(fmt.Sprintf("panic in %s", what), fmt.Errorf("%v\n%s", r, debug.Stack()))
+		}
+	}()
+	fn()
 }
 
 func (ws *WebSocket) ID() string {
@@ -220,7 +310,7 @@ func (ws *WebSocket) SetUniqueId(uniqueId string) {
 }
 
 func (ws *WebSocket) IsClosed() bool {
-	return ws.isClosed
+	return ws.isClosed.Load()
 }
 
 func (ws *WebSocket) GetProtocol() common.ProtocolVersion {
@@ -237,8 +327,11 @@ func NewServer(conf *config.Config, logger internal.LogHandler) *Server {
 	go pool.Start()
 
 	server := Server{
-		conf:          conf,
-		upgrader:      websocket.Upgrader{Subprotocols: []string{}},
+		conf: conf,
+		upgrader: websocket.Upgrader{
+			Subprotocols: []string{},
+			CheckOrigin:  func(r *http.Request) bool { return true },
+		},
 		pool:          pool,
 		logger:        logger,
 		pending:       make(map[string]chan string),
@@ -282,18 +375,6 @@ func (s *Server) handleWsRequest(w http.ResponseWriter, r *http.Request, params 
 	id := params.ByName("id")
 	//s.logger.Debug(fmt.Sprintf("connection initiated from remote %s", r.RemoteAddr))
 
-	// check id above existed connections
-	for _, client := range s.pool.clients {
-		if client.id == id {
-			s.logger.Debug(fmt.Sprintf("%s requested new connection", id))
-			s.pool.unregister <- client
-		}
-	}
-
-	s.upgrader.CheckOrigin = func(r *http.Request) bool {
-		return true
-	}
-
 	clientSubProto := websocket.Subprotocols(r)
 	requestedProto := ""
 	for _, proto := range clientSubProto {
@@ -327,7 +408,7 @@ func (s *Server) handleWsRequest(w http.ResponseWriter, r *http.Request, params 
 	}
 
 	//s.logger.Debug(fmt.Sprintf("upgraded socket for %s and ready to receive data", id))
-	ws := WebSocket{
+	ws := &WebSocket{
 		conn:           conn,
 		id:             id,
 		protocol:       protocol,
@@ -335,17 +416,30 @@ func (s *Server) handleWsRequest(w http.ResponseWriter, r *http.Request, params 
 		send:           make(chan []byte, 256),
 		logger:         s.logger,
 		messageHandler: s.messageHandler,
-		isClosed:       false,
 		watchdog:       s.watchdog,
-		mutex:          sync.Mutex{},
 		pingPeriod:     s.pingPeriod,
 		pongWait:       s.pongWait,
 		silenceWait:    s.silenceWait,
 	}
-	s.pool.register <- &ws
+	// an existing connection under the same id is replaced and closed by the pool
+	if !s.pool.submit(s.pool.register, ws) {
+		_ = conn.Close()
+		return
+	}
 
 	go ws.readPump()
 	go ws.writePump()
+}
+
+// submit hands the connection to the pool goroutine, and reports false if the pool has stopped and
+// nobody will ever receive it.
+func (pool *Pool) submit(ch chan *WebSocket, ws *WebSocket) bool {
+	select {
+	case ch <- ws:
+		return true
+	case <-pool.stop:
+		return false
+	}
 }
 
 // readWindow is how long the connection may stay silent before the read deadline closes it. Any
@@ -388,16 +482,31 @@ func (ws *WebSocket) readPump() {
 			break
 		}
 		_ = ws.conn.SetReadDeadline(time.Now().Add(ws.readWindow()))
-		ws.pool.register <- ws
+		ws.pool.submit(ws.pool.register, ws)
 		ws.logger.RawDataEvent("IN", string(message))
 		if ws.messageHandler != nil {
-			err = ws.messageHandler(ws, message)
-			if err != nil {
-				ws.logger.Error(fmt.Sprintf("handling message from %s", ws.id), err)
-				continue
+			if !ws.handleMessage(message) {
+				// state touched by the panicking handler may be half-written; the charge point
+				// reconnects and starts over, the rest of the fleet carries on
+				return
 			}
 		}
 	}
+}
+
+// handleMessage runs the message handler and reports false if it panicked.
+func (ws *WebSocket) handleMessage(message []byte) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			ws.logger.Error(fmt.Sprintf("panic handling message from %s, closing connection", ws.id),
+				fmt.Errorf("%v\n%s", r, debug.Stack()))
+			ok = false
+		}
+	}()
+	if err := ws.messageHandler(ws, message); err != nil {
+		ws.logger.Error(fmt.Sprintf("handling message from %s", ws.id), err)
+	}
+	return true
 }
 
 func (ws *WebSocket) writePump() {
@@ -443,7 +552,7 @@ func (ws *WebSocket) writePump() {
 func (ws *WebSocket) writeMessage(messageType int, message []byte) error {
 	ws.mutex.Lock()
 	defer ws.mutex.Unlock()
-	if ws.isClosed {
+	if ws.isClosed.Load() {
 		return fmt.Errorf("write cancelled, socket is closed")
 	}
 	// gorilla permits one writer at a time, which the mutex above provides; the deadline is what
@@ -453,17 +562,15 @@ func (ws *WebSocket) writeMessage(messageType int, message []byte) error {
 }
 
 // close closing the websocket connection
+// close closes the socket and unregisters it; both pumps call it on their way out, and only the
+// first call does anything. The pool decides whether the charge point is reported offline.
 func (ws *WebSocket) close() {
-	ws.mutex.Lock()
-	defer ws.mutex.Unlock()
-
-	go ws.watchdog.OnOnlineStatusChanged(ws.id, false)
-
-	ws.pool.unregister <- ws
-	if !ws.isClosed {
-		ws.isClosed = true
-		_ = ws.conn.Close()
+	if !ws.isClosed.CompareAndSwap(false, true) {
+		return
 	}
+	// gorilla allows Close concurrently with a write, so no need to wait for ws.mutex
+	_ = ws.conn.Close()
+	ws.pool.submit(ws.pool.unregister, ws)
 }
 
 func (s *Server) Start() error {
@@ -621,17 +728,10 @@ type Status struct {
 }
 
 func (s *Server) GetStatus() []byte {
-	clientList := ""
-	for _, client := range s.pool.clients {
-		clientList += client.id + ","
-	}
-	// remove the last comma
-	if len(clientList) > 0 {
-		clientList = clientList[:len(clientList)-1]
-	}
+	ids := s.pool.clientIds()
 	status := &Status{
-		ConnectedClients: clientList,
-		TotalClients:     len(s.pool.clients),
+		ConnectedClients: strings.Join(ids, ","),
+		TotalClients:     len(ids),
 	}
 	data, err := json.Marshal(status)
 	if err != nil {

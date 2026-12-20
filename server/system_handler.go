@@ -138,7 +138,12 @@ type AuthService interface {
 }
 
 type SystemHandler struct {
-	chargePoints    map[string]*ChargePointState
+	chargePoints map[string]*ChargePointState
+	// stateMux guards chargePoints and the connectors map of every state in it, nothing else.
+	// Those maps grow from handlers that run without h.mux (heartbeat, meter values, API) while
+	// others range over them; an unguarded write there is a fatal error recover cannot catch.
+	// Never held across database I/O or a channel send.
+	stateMux        sync.RWMutex
 	lastMeter       map[int]*entity.TransactionMeter
 	meterMux        sync.Mutex // guards lastMeter: written by each charge point's read goroutine, read by the load balancer
 	database        internal.Database
@@ -194,7 +199,7 @@ func NewSystemHandler(location *time.Location) *SystemHandler {
 func (h *SystemHandler) updateActiveTransactionsCounter() {
 	// calculate transactions per locations
 	locations := make(map[string]int)
-	for _, cp := range h.chargePoints {
+	for _, cp := range h.chargePointStates() {
 		if cp.model.LocationId != "" {
 			locations[cp.model.LocationId] += len(cp.transactions)
 		}
@@ -258,22 +263,28 @@ func (h *SystemHandler) SetErrorListener(listener ErrorListener) {
 // common function for event listeners
 func (h *SystemHandler) notifyEventListeners(event internal.Event, eventData *internal.EventMessage) {
 	for _, listener := range h.eventListeners {
-		switch event {
-		case internal.StatusNotification:
-			listener.OnStatusNotification(eventData)
-		case internal.TransactionStart:
-			listener.OnTransactionStart(eventData)
-		case internal.TransactionStop:
-			listener.OnTransactionStop(eventData)
-		case internal.Authorize:
-			listener.OnAuthorize(eventData)
-		case internal.TransactionEvent:
-			listener.OnTransactionEvent(eventData)
-		case internal.Alert:
-			listener.OnAlert(eventData)
-		case internal.Information:
-			listener.OnInfo(eventData)
-		}
+		safely(h.logger, fmt.Sprintf("event listener %T", listener), func() {
+			h.notifyEventListener(listener, event, eventData)
+		})
+	}
+}
+
+func (h *SystemHandler) notifyEventListener(listener internal.EventHandler, event internal.Event, eventData *internal.EventMessage) {
+	switch event {
+	case internal.StatusNotification:
+		listener.OnStatusNotification(eventData)
+	case internal.TransactionStart:
+		listener.OnTransactionStart(eventData)
+	case internal.TransactionStop:
+		listener.OnTransactionStop(eventData)
+	case internal.Authorize:
+		listener.OnAuthorize(eventData)
+	case internal.TransactionEvent:
+		listener.OnTransactionEvent(eventData)
+	case internal.Alert:
+		listener.OnAlert(eventData)
+	case internal.Information:
+		listener.OnInfo(eventData)
 	}
 }
 
@@ -337,8 +348,8 @@ func (h *SystemHandler) OnStart() error {
 	}
 	h.trigger.Start()
 	// registering all connectors with active transactions
-	for _, cp := range h.chargePoints {
-		for _, c := range cp.connectors {
+	for _, cp := range h.chargePointStates() {
+		for _, c := range h.connectorsOf(cp) {
 			h.checkListenTransaction(c, cp.model.IsOnline)
 		}
 	}
@@ -372,8 +383,53 @@ func (h *SystemHandler) initializeChargePointState(chp *entity.ChargePoint) *Cha
 			state.registerTransaction(c.CurrentTransactionId)
 		}
 	}
-	h.chargePoints[chp.Id] = state
+	return h.storeChargePoint(state)
+}
+
+// storeChargePoint publishes a state built outside the lock, and returns the one already stored
+// under its id if another goroutine published first.
+func (h *SystemHandler) storeChargePoint(state *ChargePointState) *ChargePointState {
+	h.stateMux.Lock()
+	defer h.stateMux.Unlock()
+	if existing, ok := h.chargePoints[state.model.Id]; ok {
+		return existing
+	}
+	h.chargePoints[state.model.Id] = state
 	return state
+}
+
+// chargePointStates returns a snapshot of the known charge points, to range over without the lock.
+func (h *SystemHandler) chargePointStates() []*ChargePointState {
+	h.stateMux.RLock()
+	defer h.stateMux.RUnlock()
+	list := make([]*ChargePointState, 0, len(h.chargePoints))
+	for _, cp := range h.chargePoints {
+		list = append(list, cp)
+	}
+	return list
+}
+
+// connectorsOf returns a snapshot of the charge point's connectors.
+func (h *SystemHandler) connectorsOf(cps *ChargePointState) []*entity.Connector {
+	h.stateMux.RLock()
+	defer h.stateMux.RUnlock()
+	list := make([]*entity.Connector, 0, len(cps.connectors))
+	for _, c := range cps.connectors {
+		list = append(list, c)
+	}
+	return list
+}
+
+// storeConnector adds the connector to the charge point's map and returns it, or the connector
+// already stored under its id; stored reports whether this one was added.
+func (h *SystemHandler) storeConnector(cps *ChargePointState, connector *entity.Connector) (result *entity.Connector, stored bool) {
+	h.stateMux.Lock()
+	defer h.stateMux.Unlock()
+	if existing, ok := cps.connectors[connector.Id]; ok {
+		return existing, false
+	}
+	cps.connectors[connector.Id] = connector
+	return connector, true
 }
 
 /*
@@ -438,7 +494,9 @@ func (h *SystemHandler) addChargePoint(chargePointId string) *ChargePointState {
 }
 
 func (h *SystemHandler) getConnector(cps *ChargePointState, id int) *entity.Connector {
+	h.stateMux.RLock()
 	connector, ok := cps.connectors[id]
+	h.stateMux.RUnlock()
 	if ok {
 		return connector
 	}
@@ -447,14 +505,13 @@ func (h *SystemHandler) getConnector(cps *ChargePointState, id int) *entity.Conn
 		c, _ := h.database.GetConnector(id, cps.model.Id)
 		if c != nil {
 			c.Init()
-			cps.connectors[id] = c
+			c, _ = h.storeConnector(cps, c)
 			return c
 		}
 	}
 	// create new connector
-	connector = entity.NewConnector(id, cps.model.Id)
-	cps.connectors[id] = connector
-	if h.database != nil {
+	connector, stored := h.storeConnector(cps, entity.NewConnector(id, cps.model.Id))
+	if stored && h.database != nil {
 		err := h.database.AddConnector(connector)
 		if err != nil {
 			h.logger.Error("failed to add connector to database", err)
@@ -465,7 +522,9 @@ func (h *SystemHandler) getConnector(cps *ChargePointState, id int) *entity.Conn
 
 // select charge point
 func (h *SystemHandler) getChargePoint(chargePointId string) (*ChargePointState, bool) {
+	h.stateMux.RLock()
 	state, ok := h.chargePoints[chargePointId]
+	h.stateMux.RUnlock()
 	if ok {
 		return state, ok
 	}
@@ -1551,7 +1610,7 @@ func (h *SystemHandler) OnOnlineStatusChanged(id string, isOnline bool) {
 			if !isOnline {
 				status = "Offline"
 			}
-			for _, c := range state.connectors {
+			for _, c := range h.connectorsOf(state) {
 				// check active transactions only if online status is changed
 				h.checkListenTransaction(c, isOnline)
 
@@ -2026,7 +2085,7 @@ func (h *SystemHandler) setTransactionProtocolVersion(transaction *entity.Transa
 func (h *SystemHandler) getConnectorByEvseAndConnectorId(cps *ChargePointState, evseId *int, connectorId int) *entity.Connector {
 	// For OCPP 2.0.1, we might need to look up by EVSE ID
 	if evseId != nil {
-		for _, connector := range cps.connectors {
+		for _, connector := range h.connectorsOf(cps) {
 			if connector.EvseId != nil && *connector.EvseId == *evseId && connector.Id == connectorId {
 				return connector
 			}
