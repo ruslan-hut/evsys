@@ -122,21 +122,6 @@ Note the rollback cannot restore connector pointers — by then those connectors
 may have started real sessions, and repinning them to a dead transaction is the
 failure this migration exists to undo.
 
-### Migration 005: Unique transaction_id
-**Status:** Available
-**Version:** 5
-**Files:**
-- `005_transaction_id.js` - Forward migration
-- `005_rollback.js` - Rollback script (sets the version back, keeps the index)
-- `verify_005.js` - Verification checks
-
-**Changes:**
-- Creates the unique index `transaction_id_1` on `transactions`. Production already
-  had it, created by hand; same name and specification, so the migration changes
-  nothing there. A fresh installation gets it from here.
-- The rollback does not drop the index: it predates the migration and is the only
-  guard against a duplicate transaction id.
-
 ## Schema Version Tracking
 
 The current schema version is stored in the `schema_version` collection:

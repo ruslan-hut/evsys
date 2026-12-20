@@ -269,30 +269,19 @@ func (h *V201Handlers) OnTransactionEvent(chargePointId string, request *transac
 			transaction.Username = userTag.Username
 		}
 
-		// the id is allocated and the transaction stored under the same lock as OnStartTransaction,
-		// so the two paths cannot hand out one id twice, and a transaction that is not stored is
-		// not started
-		h.systemHandler.mux.Lock()
-		transactionId, err := h.systemHandler.allocateTransactionId()
-		if err != nil {
-			h.systemHandler.mux.Unlock()
-			return nil, fmt.Errorf("last transaction id is unknown: %w", err)
-		}
-		transaction.Id = transactionId
+		// Set transaction ID
+		newTransactionId++
+		transaction.Id = newTransactionId
 
+		// Call billing service
 		if h.systemHandler.billing != nil {
 			_ = h.systemHandler.billing.OnTransactionStart(transaction)
 		}
 
+		// Save to database
 		if h.systemHandler.database != nil {
-			if err := h.systemHandler.database.AddTransaction(transaction); err != nil {
-				h.systemHandler.nextTransactionId = 0
-				h.systemHandler.mux.Unlock()
-				return nil, fmt.Errorf("add transaction #%d: %w", transaction.Id, err)
-			}
+			_ = h.systemHandler.database.AddTransaction(transaction)
 		}
-		h.systemHandler.nextTransactionId = transaction.Id + 1
-		h.systemHandler.mux.Unlock()
 
 		// Update connector
 		connector.Lock()

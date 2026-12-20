@@ -21,7 +21,7 @@ type faultedStubDB struct {
 	mu          sync.Mutex
 	transaction *entity.Transaction
 	lastSample  *entity.TransactionMeter
-	closed      bool // FinishOpenTransaction was called with is_finished set
+	closed      bool // UpdateTransaction was called with is_finished set
 	connFreed   bool // UpdateConnector was called releasing the connector
 }
 
@@ -46,13 +46,13 @@ func (s *faultedStubDB) ReadAllTransactionMeterValues(int) ([]entity.Transaction
 	return []entity.TransactionMeter{*s.lastSample}, nil
 }
 
-func (s *faultedStubDB) FinishOpenTransaction(t *entity.Transaction) (bool, error) {
+func (s *faultedStubDB) UpdateTransaction(t *entity.Transaction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t.IsFinished {
 		s.closed = true
 	}
-	return true, nil
+	return nil
 }
 
 func (s *faultedStubDB) UpdateConnector(c *entity.Connector) error {

@@ -64,15 +64,9 @@ func (s *abandonedStubDB) ReadAllTransactionMeterValues(int) ([]entity.Transacti
 	return s.samples, nil
 }
 
-// GetTransaction serves the re-read finishAbandonedTransaction makes before closing: the
-// transaction is still open.
-func (s *abandonedStubDB) GetTransaction(id int) (*entity.Transaction, error) {
-	return &entity.Transaction{Id: id}, nil
-}
-
-func (s *abandonedStubDB) FinishOpenTransaction(t *entity.Transaction) (bool, error) {
+func (s *abandonedStubDB) UpdateTransaction(t *entity.Transaction) error {
 	s.savedMeterValues = t.MeterValues
-	return true, nil
+	return nil
 }
 
 func (s *abandonedStubDB) DeleteTransactionMeterValues(int) error {
@@ -185,15 +179,11 @@ func (s *bootReconcileStubDB) ReadAllTransactionMeterValues(int) ([]entity.Trans
 	return nil, nil
 }
 
-func (s *bootReconcileStubDB) GetTransaction(id int) (*entity.Transaction, error) {
-	return &entity.Transaction{Id: id}, nil
-}
-
-func (s *bootReconcileStubDB) FinishOpenTransaction(*entity.Transaction) (bool, error) {
+func (s *bootReconcileStubDB) UpdateTransaction(*entity.Transaction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updated = true
-	return true, nil
+	return nil
 }
 
 func (s *bootReconcileStubDB) DeleteTransactionMeterValues(int) error { return nil }

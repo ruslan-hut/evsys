@@ -20,6 +20,8 @@ import (
 	"time"
 )
 
+var newTransactionId = 1
+
 // meterConfigTimeout bounds the boot-time read of a charge point's sample list.
 // Enforcement runs on its own goroutine, so this delays nothing else.
 const meterConfigTimeout = 15 * time.Second
@@ -167,9 +169,6 @@ type SystemHandler struct {
 	bootReconcileDelay time.Duration
 	location           *time.Location
 	mux                sync.Mutex
-	// nextTransactionId is the id the next transaction gets; 0 while it is unknown because the
-	// last stored id could not be read. Guarded by mux.
-	nextTransactionId int
 
 	// consumedSeries remembers which label pairs the consumed power gauge currently holds, so a
 	// group that drops out of the daily aggregation - yesterday's sessions after midnight - is
@@ -319,11 +318,14 @@ func (h *SystemHandler) OnStart() error {
 		}
 		h.logger.FeatureEvent("Start", "", fmt.Sprintf("loaded %d charge points, %d connectors from database", totalPoints, totalConnectors))
 
-		h.mux.Lock()
-		if err := h.loadTransactionId(); err != nil {
-			h.logger.Error("last transaction id is unknown, transactions are refused until it is read", err)
+		// load transactions from database
+		transaction, err := h.database.GetLastTransaction()
+		if err != nil {
+			h.logger.Warn(fmt.Sprintf("no transactions in the database; id will start with %d; %v", newTransactionId, err))
 		}
-		h.mux.Unlock()
+		if transaction != nil {
+			newTransactionId = transaction.Id + 1
+		}
 
 		// load last meter values from database; used to calculate power rate
 		meterValues, err := h.database.ReadLastMeterValues()
@@ -568,18 +570,7 @@ func (h *SystemHandler) OnBootNotification(chargePointId string, request *core.B
 				}
 			}
 		}
-		if h.nextTransactionId == 0 {
-			if err := h.loadTransactionId(); err != nil {
-				h.logger.Error("boot: last transaction id is unknown", err)
-			}
-		}
-		if h.nextTransactionId > 0 {
-			go h.reconcileAfterBoot(chargePointId, h.nextTransactionId)
-		} else {
-			// without the watermark a session started during the reconcile delay looks like a
-			// leftover of the boot and would be closed live; the sweep reaches real leftovers later
-			h.logger.Warn(fmt.Sprintf("boot of %s: transaction id unknown, open transactions left to the sweep", chargePointId))
-		}
+		go h.reconcileAfterBoot(chargePointId, newTransactionId)
 		go h.enforceMeterValueInterval(chargePointId, state.triggerMessage)
 		go h.enforceMeterMeasurands(chargePointId)
 	} else {
@@ -724,23 +715,12 @@ func (h *SystemHandler) OnStartTransaction(chargePointId string, request *core.S
 			h.logger.Error("start transaction: cannot read the transaction held by the connector", err)
 			return core.NewStartTransactionResponse(types.NewIdTagInfo(types.AuthorizationStatusBlocked), 0), nil
 		}
-		if transaction != nil && !transaction.IsFinished && transaction.ConnectorId == connector.Id {
-			if isRepeatedStart(transaction, request) {
+		if transaction != nil {
+			if !transaction.IsFinished && transaction.ConnectorId == connector.Id {
 				h.logger.FeatureEvent(request.GetFeatureName(), chargePointId, fmt.Sprintf("start transaction: connector %d is already started transaction %d", connector.Id, connector.CurrentTransactionId))
 				return core.NewStartTransactionResponse(types.NewIdTagInfo(types.AuthorizationStatusAccepted), connector.CurrentTransactionId), nil
 			}
-			// A different start on a connector whose session is still open. A charge point does
-			// not start a second session on a connector while it has one, so its StopTransaction
-			// for the open one was lost. Answering with the old id, as this used to, merged the
-			// new session into the old one, often another driver's: billed to the old id tag and
-			// measured from the old meter start. The open one is closed the way the sweep closes
-			// an abandoned transaction, billed on its last meter value, and a new one is started.
-			h.logger.Warn(fmt.Sprintf("start on %s@%d with id tag %s, meter %d while transaction #%d (id tag %s, meter start %d) is open: its stop was lost, closing it",
-				chargePointId, connector.Id, request.IdTag, request.MeterStart, transaction.Id, transaction.IdTag, transaction.MeterStart))
-			h.closeReplacedTransaction(state, connector, transaction)
-			transaction = nil
-		}
-		if transaction != nil {
+
 			if transaction.IsFinished {
 				// pointer left behind by a stop that closed the transaction without releasing
 				// the connector; without clearing it here every start is refused forever
@@ -778,12 +758,6 @@ func (h *SystemHandler) OnStartTransaction(chargePointId string, request *core.S
 	//	return core.NewStartTransactionResponse(types.NewIdTagInfo(auth), 0), nil
 	//}
 
-	transactionId, err := h.allocateTransactionId()
-	if err != nil {
-		h.logger.Error("start transaction: last transaction id is unknown", err)
-		return core.NewStartTransactionResponse(types.NewIdTagInfo(types.AuthorizationStatusBlocked), 0), nil
-	}
-
 	userTag := h.getUserTag(request.IdTag)
 
 	transaction := &entity.Transaction{
@@ -796,13 +770,19 @@ func (h *SystemHandler) OnStartTransaction(chargePointId string, request *core.S
 		MeterStart:    request.MeterStart,
 		TimeStart:     request.GetTimestamp(),
 		ReservationId: request.ReservationId,
-		Id:            transactionId,
+		Id:            newTransactionId,
 		UserTag:       userTag,
 	}
+	newTransactionId += 1
 
 	if userTag.Source == sourceOCPI {
 		transaction.SessionId = userTag.IdTag
 	}
+
+	connector.CurrentTransactionId = transaction.Id
+	connector.CurrentPowerLimit = 0
+	state.registerTransaction(transaction.Id)
+	h.updateActiveTransactionsCounter()
 
 	if h.database != nil {
 
@@ -827,34 +807,13 @@ func (h *SystemHandler) OnStartTransaction(chargePointId string, request *core.S
 		// billing module may set payment plan for transaction,
 		// but it does not store transaction in database
 
-		// stored before the connector learns of it: a session the database does not hold cannot
-		// be stopped, billed or swept, so it is refused rather than accepted under an id that
-		// leads nowhere. The id is read again on the next start, since a duplicate key means the
-		// counter fell behind the stored ids.
-		if err := h.database.AddTransaction(transaction); err != nil {
-			h.nextTransactionId = 0
-			h.logger.Error(fmt.Sprintf("start transaction on %s@%d refused: add transaction #%d", chargePointId, request.ConnectorId, transaction.Id), err)
-			eventMessage := &internal.EventMessage{
-				ChargePointId: chargePointId,
-				ConnectorId:   request.ConnectorId,
-				Username:      transaction.Username,
-				IdTag:         transaction.IdTag,
-				Info:          fmt.Sprintf("start refused, transaction not stored: %v", err),
-				Payload:       request,
-			}
-			go h.notifyEventListeners(internal.Alert, eventMessage)
-			return core.NewStartTransactionResponse(types.NewIdTagInfo(types.AuthorizationStatusBlocked), 0), nil
+		err := h.database.AddTransaction(transaction)
+		if err != nil {
+			h.logger.Error("add transaction", err)
 		}
-	}
-	h.nextTransactionId = transaction.Id + 1
 
-	connector.CurrentTransactionId = transaction.Id
-	connector.CurrentPowerLimit = 0
-	state.registerTransaction(transaction.Id)
-	h.updateActiveTransactionsCounter()
-
-	if h.database != nil {
-		if err := h.database.UpdateConnector(connector); err != nil {
+		err = h.database.UpdateConnector(connector)
+		if err != nil {
 			h.logger.Error("update connector", err)
 		}
 	}
@@ -876,87 +835,6 @@ func (h *SystemHandler) OnStartTransaction(chargePointId string, request *core.S
 
 	h.logger.FeatureEvent(request.GetFeatureName(), chargePointId, fmt.Sprintf("started transaction #%v for connector %v", transaction.Id, transaction.ConnectorId))
 	return core.NewStartTransactionResponse(types.NewIdTagInfo(types.AuthorizationStatusAccepted), transaction.Id), nil
-}
-
-// isRepeatedStart reports whether a StartTransaction is a resend of the one that opened the stored
-// transaction, rather than a new session on the same connector. The stored time has millisecond
-// precision. A start without a timestamp was stored with the time it arrived, which a resend cannot
-// match, so only the id tag and the meter are compared then.
-func isRepeatedStart(transaction *entity.Transaction, request *core.StartTransactionRequest) bool {
-	if !strings.EqualFold(transaction.IdTag, request.IdTag) || transaction.MeterStart != request.MeterStart {
-		return false
-	}
-	if request.Timestamp == nil {
-		return true
-	}
-	return transaction.TimeStart.Truncate(time.Millisecond).Equal(request.Timestamp.Truncate(time.Millisecond))
-}
-
-// closeReplacedTransaction closes the open transaction a new StartTransaction displaces, through
-// the same close the sweep uses, and frees the connector. Must be called with h.mux and the
-// connector lock held.
-func (h *SystemHandler) closeReplacedTransaction(state *ChargePointState, connector *entity.Connector, transaction *entity.Transaction) {
-	h.trigger.Unregister <- transaction.Id
-	meterValue, closed := h.closeTransactionBySystem(transaction)
-	if closed {
-		h.countSystemClose(state, transaction, meterValue)
-		if err := h.database.DeleteTransactionMeterValues(transaction.Id); err != nil {
-			h.logger.Error("delete transaction meter values", err)
-		}
-		eventMessage := &internal.EventMessage{
-			ChargePointId: transaction.ChargePointId,
-			ConnectorId:   transaction.ConnectorId,
-			LocationId:    state.model.LocationId,
-			Evse:          state.EvseId(transaction.ConnectorId),
-			TransactionId: transaction.Id,
-			Username:      transaction.Username,
-			IdTag:         transaction.IdTag,
-			Status:        connector.Status,
-			Time:          h.getTime(),
-			Info:          fmt.Sprintf("transaction was %s: a new start arrived on its connector", transaction.Reason),
-		}
-		go h.notifyEventListeners(internal.Alert, eventMessage)
-	}
-	state.unregisterTransaction(transaction.Id)
-	h.updateActiveTransactionsCounter()
-	connector.CurrentTransactionId = -1
-	connector.CurrentPowerLimit = 0
-	if err := h.database.UpdateConnector(connector); err != nil {
-		h.logger.Error("update connector", err)
-	}
-}
-
-// loadTransactionId reads the last stored transaction id. An empty collection starts the count at
-// 1; any other failure leaves it unknown, because starting at 1 over existing transactions would
-// hand out ids that are already taken. Must be called with h.mux held.
-func (h *SystemHandler) loadTransactionId() error {
-	if h.database == nil {
-		h.nextTransactionId = 1
-		return nil
-	}
-	last, err := h.database.GetLastTransaction()
-	if err != nil {
-		if !internal.IsNotFound(err) {
-			h.nextTransactionId = 0
-			return err
-		}
-		h.nextTransactionId = 1
-		return nil
-	}
-	h.nextTransactionId = last.Id + 1
-	return nil
-}
-
-// allocateTransactionId returns the id for the next transaction, reading the last stored id first
-// if it is not known yet. The counter advances only once the transaction is stored. Must be called
-// with h.mux held.
-func (h *SystemHandler) allocateTransactionId() (int, error) {
-	if h.nextTransactionId == 0 {
-		if err := h.loadTransactionId(); err != nil {
-			return 0, err
-		}
-	}
-	return h.nextTransactionId, nil
 }
 
 func (h *SystemHandler) OnStopTransaction(chargePointId string, request *core.StopTransactionRequest) (*core.StopTransactionResponse, error) {
@@ -1035,11 +913,6 @@ func (h *SystemHandler) OnStopTransaction(chargePointId string, request *core.St
 	// leaves the database briefly showing an open transaction whose connector has moved on, which
 	// is exactly the shape of an abandoned one, and the sweeper would claim a stop in progress.
 	releaseConnector := func() {
-		// a late stop for a transaction the system closed when a new start displaced it must not
-		// clear the pointer of the session now running on the connector
-		if connector.CurrentTransactionId != transaction.Id {
-			return
-		}
 		connector.CurrentTransactionId = -1
 		connector.CurrentPowerLimit = 0
 		if err = h.database.UpdateConnector(connector); err != nil {
@@ -1923,107 +1796,11 @@ func (h *SystemHandler) reconcileChargePointTransactions(chargePointId string, i
 
 // finishAbandonedTransaction closes a single transaction that will never receive its
 // StopTransaction, bills it if any energy was measured, and frees the connector it was holding.
-// The transaction is a copy read earlier - by the sweep's aggregation, the boot reconcile or the
-// Faulted check - and the charge point's own StopTransaction may have landed since. That stop is
-// authoritative: if the transaction is no longer open, nothing is billed, released or announced.
 func (h *SystemHandler) finishAbandonedTransaction(transaction *entity.Transaction) {
-	current, err := h.database.GetTransaction(transaction.Id)
-	if err != nil {
-		h.logger.Error(fmt.Sprintf("close transaction #%d: read current state", transaction.Id), err)
-		return
-	}
-	if current.IsFinished {
-		h.logger.Warn(fmt.Sprintf("transaction #%d on %s was finished as %q before the system closed it, left as is",
-			transaction.Id, transaction.ChargePointId, current.Reason))
-		return
-	}
-
 	h.trigger.Unregister <- transaction.Id
 
-	meterValue, closed := h.closeTransactionBySystem(transaction)
-	if !closed {
-		return
-	}
-
-	// getChargePoint and getConnector both mutate maps that every OCPP handler reads under
-	// h.mux; this runs on the sweep goroutine, so it has to take the same lock or the two race
-	// and crash the process on a concurrent map write
-	h.mux.Lock()
-	state, _ := h.getChargePoint(transaction.ChargePointId)
-	abortedWhileActive := false
-	var connectorStatus string
-	if state != nil {
-		state.unregisterTransaction(transaction.Id)
-
-		// trace the dangerous case: the sweep is closing a transaction the charger may still
-		// consider live. The connector's last reported status is the only in-band signal here,
-		// and a charging status means an active session is being aborted and an occupied
-		// connector freed - the car keeps drawing power with no record kept, and the connector
-		// is offered to the next driver
-		if connector := h.getConnector(state, transaction.ConnectorId); connector != nil {
-			connector.Lock()
-			connectorStatus = connector.Status
-			connector.Unlock()
-			abortedWhileActive = isActiveChargingStatus(connectorStatus)
-		}
-
-		h.releaseConnector(state, transaction)
-		h.countSystemClose(state, transaction, meterValue)
-	}
-	h.mux.Unlock()
-
-	if err := h.database.DeleteTransactionMeterValues(transaction.Id); err != nil {
-		h.logger.Error("delete transaction meter values", err)
-	}
-
-	info := fmt.Sprintf("transaction was %s", transaction.Reason)
-	if abortedWhileActive {
-		// distinct warning so this is greppable apart from the routine close of a dead session
-		h.logger.Warn(fmt.Sprintf("transaction #%d on %s closed by system while connector %d still reports %s: session may be live on the charger",
-			transaction.Id, transaction.ChargePointId, transaction.ConnectorId, connectorStatus))
-		info = fmt.Sprintf("%s while connector still reports %s", info, connectorStatus)
-	}
-
-	eventMessage := &internal.EventMessage{
-		ChargePointId: transaction.ChargePointId,
-		ConnectorId:   transaction.ConnectorId,
-		TransactionId: transaction.Id,
-		Username:      transaction.Username,
-		Status:        connectorStatus,
-		Time:          h.getTime(),
-		Info:          info,
-	}
-	go h.notifyEventListeners(internal.Alert, eventMessage)
-}
-
-// countSystemClose zeroes the power gauge and counts the energy of a transaction the system
-// closed. Must be called with h.mux held.
-func (h *SystemHandler) countSystemClose(state *ChargePointState, transaction *entity.Transaction, meterValue *entity.TransactionMeter) {
-	// a charge point that went silent sends neither StopTransaction nor a StatusNotification,
-	// the two places that zero this gauge, so it would stay stuck on the last reading
-	counters.ObservePowerRate(state.model.LocationId, transaction.ChargePointId, strconv.Itoa(transaction.ConnectorId), 0)
-	// a session closed here never reaches OnStopTransaction, the only other place this
-	// counter grows, so its energy would go unreported; a transaction with no meter value
-	// delivered nothing and adds nothing
-	if meterValue != nil {
-		consumed := transaction.MeterStop - transaction.MeterStart
-		if consumed < 0 {
-			consumed = 0
-		}
-		counters.CountConsumedPower(state.model.LocationId, transaction.ChargePointId, float64(consumed))
-	}
-}
-
-// closeTransactionBySystem fills in the stop of a transaction from its last meter value, bills it
-// and writes it, but only if the stored transaction is still open. It returns the last meter value
-// and whether the close stands; when it does not, a StopTransaction got there first and the caller
-// leaves the connector, the counters and the samples alone. A failed write still counts as a close,
-// as it always has: the connector is freed, and the sweep reaches the transaction left open later.
-// Touches neither h.mux nor the connector, so it can run under either.
-func (h *SystemHandler) closeTransactionBySystem(transaction *entity.Transaction) (*entity.TransactionMeter, bool) {
 	transaction.Init()
 	transaction.Lock()
-	defer transaction.Unlock()
 	transaction.IsFinished = true
 
 	meterValue, _ := h.database.ReadTransactionMeterValue(transaction.Id)
@@ -2057,17 +1834,72 @@ func (h *SystemHandler) closeTransactionBySystem(transaction *entity.Transaction
 		}
 	}
 
-	stillOpen, err := h.database.FinishOpenTransaction(transaction)
-	if err != nil {
+	if err := h.database.UpdateTransaction(transaction); err != nil {
 		h.logger.Error("update transaction", err)
-		return meterValue, true
 	}
-	if !stillOpen {
-		h.logger.Warn(fmt.Sprintf("transaction #%d on %s was finished by the charge point while the system was closing it, its stop is kept",
-			transaction.Id, transaction.ChargePointId))
-		return meterValue, false
+	transaction.Unlock()
+
+	// getChargePoint and getConnector both mutate maps that every OCPP handler reads under
+	// h.mux; this runs on the sweep goroutine, so it has to take the same lock or the two race
+	// and crash the process on a concurrent map write
+	h.mux.Lock()
+	state, _ := h.getChargePoint(transaction.ChargePointId)
+	abortedWhileActive := false
+	var connectorStatus string
+	if state != nil {
+		state.unregisterTransaction(transaction.Id)
+
+		// trace the dangerous case: the sweep is closing a transaction the charger may still
+		// consider live. The connector's last reported status is the only in-band signal here,
+		// and a charging status means an active session is being aborted and an occupied
+		// connector freed - the car keeps drawing power with no record kept, and the connector
+		// is offered to the next driver
+		if connector := h.getConnector(state, transaction.ConnectorId); connector != nil {
+			connector.Lock()
+			connectorStatus = connector.Status
+			connector.Unlock()
+			abortedWhileActive = isActiveChargingStatus(connectorStatus)
+		}
+
+		h.releaseConnector(state, transaction)
+		// a charge point that went silent sends neither StopTransaction nor a StatusNotification,
+		// the two places that zero this gauge, so it would stay stuck on the last reading
+		counters.ObservePowerRate(state.model.LocationId, transaction.ChargePointId, strconv.Itoa(transaction.ConnectorId), 0)
+		// a session closed here never reaches OnStopTransaction, the only other place this
+		// counter grows, so its energy would go unreported; a transaction with no meter value
+		// delivered nothing and adds nothing
+		if meterValue != nil {
+			consumed := transaction.MeterStop - transaction.MeterStart
+			if consumed < 0 {
+				consumed = 0
+			}
+			counters.CountConsumedPower(state.model.LocationId, transaction.ChargePointId, float64(consumed))
+		}
 	}
-	return meterValue, true
+	h.mux.Unlock()
+
+	if err := h.database.DeleteTransactionMeterValues(transaction.Id); err != nil {
+		h.logger.Error("delete transaction meter values", err)
+	}
+
+	info := fmt.Sprintf("transaction was %s", transaction.Reason)
+	if abortedWhileActive {
+		// distinct warning so this is greppable apart from the routine close of a dead session
+		h.logger.Warn(fmt.Sprintf("transaction #%d on %s closed by system while connector %d still reports %s: session may be live on the charger",
+			transaction.Id, transaction.ChargePointId, transaction.ConnectorId, connectorStatus))
+		info = fmt.Sprintf("%s while connector still reports %s", info, connectorStatus)
+	}
+
+	eventMessage := &internal.EventMessage{
+		ChargePointId: transaction.ChargePointId,
+		ConnectorId:   transaction.ConnectorId,
+		TransactionId: transaction.Id,
+		Username:      transaction.Username,
+		Status:        connectorStatus,
+		Time:          h.getTime(),
+		Info:          info,
+	}
+	go h.notifyEventListeners(internal.Alert, eventMessage)
 }
 
 // finishFaultedTransaction closes the transaction left open on a connector that has reported
