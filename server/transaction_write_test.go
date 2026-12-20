@@ -501,3 +501,36 @@ func TestBootReconcileNeedsTheIdWatermark(t *testing.T) {
 		})
 	}
 }
+
+// startupStubDB serves what OnStart reads before it needs the trigger.
+type startupStubDB struct {
+	internal.Database
+}
+
+func (startupStubDB) ResetOnlineStatus() error                        { return nil }
+func (startupStubDB) GetChargePoints() ([]*entity.ChargePoint, error) { return nil, nil }
+func (startupStubDB) GetLastTransaction() (*entity.Transaction, error) {
+	return &entity.Transaction{Id: 5600}, nil
+}
+func (startupStubDB) ReadLastMeterValues() ([]*entity.TransactionMeter, error) { return nil, nil }
+
+// TestOnStartReadsTransactionId runs OnStart itself. It holds h.mux throughout, and reading the
+// last id under a second Lock hung the process on startup in production, before any charge point
+// could connect. The trigger is left unset so OnStart stops right after the reads.
+func TestOnStartReadsTransactionId(t *testing.T) {
+	h := newStopHandler(t, startupStubDB{}, -1)
+	h.trigger = nil
+
+	done := make(chan error, 1)
+	go func() { done <- h.OnStart() }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnStart did not return: it deadlocks")
+	}
+	h.mux.Lock()
+	defer h.mux.Unlock()
+	if h.nextTransactionId != 5601 {
+		t.Errorf("next transaction id after start = %d, want 5601", h.nextTransactionId)
+	}
+}
