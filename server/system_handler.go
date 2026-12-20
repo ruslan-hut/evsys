@@ -319,11 +319,9 @@ func (h *SystemHandler) OnStart() error {
 		}
 		h.logger.FeatureEvent("Start", "", fmt.Sprintf("loaded %d charge points, %d connectors from database", totalPoints, totalConnectors))
 
-		h.mux.Lock()
 		if err := h.loadTransactionId(); err != nil {
 			h.logger.Error("last transaction id is unknown, transactions are refused until it is read", err)
 		}
-		h.mux.Unlock()
 
 		// load last meter values from database; used to calculate power rate
 		meterValues, err := h.database.ReadLastMeterValues()
