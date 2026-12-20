@@ -44,6 +44,7 @@ type Database interface {
 	GetTransaction(id int) (*entity.Transaction, error)
 	AddTransaction(transaction *entity.Transaction) error
 	UpdateTransaction(transaction *entity.Transaction) error
+	FinishOpenTransaction(transaction *entity.Transaction) (bool, error)
 	GetUnfinishedTransactions(staleBefore, releasedBefore, suspendedBefore, offlineBefore time.Time) ([]*entity.SweptTransaction, error)
 	GetUnfinishedTransactionsForChargePoint(chargePointId string) ([]*entity.Transaction, error)
 	GetTodayConsumedEnergy() ([]*entity.ConsumedEnergy, error)
