@@ -11,6 +11,7 @@ import (
 	"evsys/ocpp/v16/localauth"
 	"evsys/ocpp/v16/remotetrigger"
 	"evsys/ocpp/v16/smartcharging"
+	"evsys/stationauth"
 	"evsys/types"
 	"evsys/utility"
 	"fmt"
@@ -992,6 +993,8 @@ func (h *SystemHandler) OnStopTransaction(chargePointId string, request *core.St
 		return core.NewStopTransactionResponse(), nil
 	}
 
+	h.reportForeignTransaction(request.GetFeatureName(), chargePointId, transaction)
+
 	transaction.Init()
 	transaction.Lock()
 	defer transaction.Unlock()
@@ -1164,6 +1167,17 @@ func (h *SystemHandler) OnStopTransaction(chargePointId string, request *core.St
 	return core.NewStopTransactionResponse(), nil
 }
 
+// reportForeignTransaction warns when a charge point refers to a transaction of another one. The
+// message is processed all the same: this shows whether healthy charge points ever do it before
+// such messages are refused (P-274). It takes no locks, OnStopTransaction calls it under h.mux.
+func (h *SystemHandler) reportForeignTransaction(feature, chargePointId string, transaction *entity.Transaction) {
+	if transaction.ChargePointId == chargePointId {
+		return
+	}
+	h.logger.FeatureEvent(stationauth.Feature, chargePointId,
+		fmt.Sprintf("warning: %s for transaction #%d, which belongs to %s", feature, transaction.Id, transaction.ChargePointId))
+}
+
 func (h *SystemHandler) OnMeterValues(chargePointId string, request *core.MeterValuesRequest) (*core.MeterValuesResponse, error) {
 	chp, ok := h.getChargePoint(chargePointId)
 	if !ok {
@@ -1203,6 +1217,7 @@ func (h *SystemHandler) OnMeterValues(chargePointId string, request *core.MeterV
 		h.logger.Error("get transaction failed", err)
 		return core.NewMeterValuesResponse(), nil
 	}
+	h.reportForeignTransaction(request.GetFeatureName(), chargePointId, transaction)
 
 	for _, sampledValue := range request.MeterValue {
 

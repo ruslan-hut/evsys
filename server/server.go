@@ -8,6 +8,7 @@ import (
 	"evsys/internal/config"
 	"evsys/ocpp"
 	"evsys/ocpp/common"
+	"evsys/stationauth"
 	"evsys/utility"
 	"fmt"
 	"net"
@@ -73,6 +74,7 @@ type Server struct {
 	messageHandler func(ws ocpp.WebSocket, data []byte) error
 	logger         internal.LogHandler
 	watchdog       internal.StatusHandler
+	stationAuth    *stationauth.Checker // nil when station_auth.mode is off
 	// pending maps a request's unique id to the caller waiting for its
 	// CallResult. Guarded by pendingMutex: entries are created on the caller's
 	// goroutine and resolved on the connection's read pump.
@@ -367,6 +369,10 @@ func (s *Server) SetWatchdog(handler internal.StatusHandler) {
 	s.watchdog = handler
 }
 
+func (s *Server) SetStationAuth(checker *stationauth.Checker) {
+	s.stationAuth = checker
+}
+
 func (s *Server) Register(router *httprouter.Router) {
 	router.GET(wsEndpoint, s.handleWsRequest)
 }
@@ -392,6 +398,9 @@ func (s *Server) handleWsRequest(w http.ResponseWriter, r *http.Request, params 
 	if requestedProto != "" {
 		responseHeader.Add("Sec-WebSocket-Protocol", requestedProto)
 	}
+
+	// log only: the outcome changes neither the upgrade nor its response
+	authReport := s.stationAuth.Check(id, r)
 
 	conn, err := s.upgrader.Upgrade(w, r, responseHeader)
 	if err != nil {
@@ -429,6 +438,9 @@ func (s *Server) handleWsRequest(w http.ResponseWriter, r *http.Request, params 
 
 	go ws.readPump()
 	go ws.writePump()
+
+	// last, because the logger can block on its writer and must not hold up the charge point
+	s.stationAuth.Report(id, authReport)
 }
 
 // submit hands the connection to the pool goroutine, and reports false if the pool has stopped and

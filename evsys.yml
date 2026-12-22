@@ -19,6 +19,10 @@ listen:
   tls_enabled: ${TLS_ENABLED}
   cert_file: ${CERT_FILE}
   key_file: ${KEY_FILE}
+# check of the password a charge point connects with (P-274): off or log.
+# log only writes the outcome to sys_log (feature StationAuth), nobody is refused
+station_auth:
+  mode: log
 api:
   bind_ip: 127.0.0.1
   port: ${API_PORT}

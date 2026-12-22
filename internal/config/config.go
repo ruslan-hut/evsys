@@ -31,6 +31,11 @@ type Config struct {
 		CertFile string `yaml:"cert_file" env-default:""`
 		KeyFile  string `yaml:"key_file" env-default:""`
 	}
+	// StationAuth checks the password a charge point connects with. "off" checks nothing, "log"
+	// reports the outcome to the sys log and refuses nobody (P-274).
+	StationAuth struct {
+		Mode string `yaml:"mode" env-default:"off"`
+	} `yaml:"station_auth"`
 	Api struct {
 		BindIP   string `yaml:"bind_ip" env-default:"0.0.0.0"`
 		Port     string `yaml:"port" env-default:"5001"`

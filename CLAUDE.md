@@ -138,6 +138,7 @@ Feature flags:
 - `/telegram` - Telegram bot integration for notifications
 - `/ocpi` - OCPI protocol client for roaming operations
 - `/metrics` - Prometheus metrics exposure
+- `/stationauth` - Charge point password check (log only) and the set-password command
 - `/utility` - Common helpers
 - `/types` - Shared type definitions
 
@@ -254,7 +255,7 @@ Multiple concurrent goroutines run throughout application lifecycle:
 
 **MongoDB** (`internal/mongo.go`):
 - Interface-based design (`internal.Database`) for flexibility
-- Collections: charge_points, connectors, transactions, users, user_tags, payment_plans, tariffs, meter_values, sys_log, errors_log
+- Collections: charge_points, charge_point_credentials, connectors, transactions, users, user_tags, payment_plans, tariffs, meter_values, sys_log, errors_log
 - Optional mode: system runs standalone without database
 - Connection pooling with context-based operations
 
@@ -409,6 +410,19 @@ The same text stands in the CLAUDE.md of evsys and evsys-back; change both.
   in-memory connectors never learn the limit. `UpdateConnector` therefore keeps
   the stored `current_power_limit` when given 0 for the transaction already on
   record; it clears it only on release or a new transaction (P-198)
+
+### Rule: charge point passwords
+
+- `stationauth` checks Basic auth in `handleWsRequest` and only logs the outcome
+  (feature `StationAuth`); `station_auth.mode` is `off` or `log`. Refusing
+  connections is a separate stage (P-274): do not add it in passing.
+- Never log the password, the header, the presented user name or the hash, not
+  even with `is_debug`.
+- Hashes live in `charge_point_credentials`, not in `charge_points`:
+  `ChargePoint` goes out in JSON and is read by evsys-back.
+- `X-Forwarded-For` counts only when the peer is loopback (nginx).
+- A MeterValues or StopTransaction for another charge point's transaction gives
+  a `StationAuth` warning and is still processed.
 
 ### Adding Event Handlers
 

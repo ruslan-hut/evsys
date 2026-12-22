@@ -28,6 +28,10 @@ api:
   tls_enabled: true
   cert_file: c:/cert/cert.pem
   key_file: c:/cert/key.pem
+# check of the password a charge point connects with (HTTP Basic auth, OCPP Security Profile 1/2):
+# off - not checked; log - the outcome goes to sys_log (feature StationAuth), nobody is refused
+station_auth:
+  mode: off
 metrics:
   enabled: false
   bind_ip: 127.0.0.1

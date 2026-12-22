@@ -70,6 +70,28 @@ Place the configuration file to `/etc/conf/config.yml`. Then run the following c
 evsys -conf=/etc/conf/config.yml
 ```
 After that, the server will be running and waiting for connections from charging points.
+### Charge point passwords
+With `station_auth.mode: log` every connection is checked for HTTP Basic auth (OCPP Security Profile 1 or 2, user name = charge point id), and the outcome is written to `sys_log` under the feature `StationAuth`. No connection is refused. The default is `off`.
+```yaml
+station_auth:
+  mode: log
+```
+| Result | Meaning |
+|---|---|
+| `none` | no Basic auth header, or a malformed one |
+| `no_stored` | a password came, but none is set for this charge point |
+| `ok` | the password is right |
+| `wrong_user` | the user name is not the id in the URL |
+| `wrong_password` | the password is wrong |
+
+`via` tells a connection through the local reverse proxy (`nginx`) from one made straight to the port (`direct`).
+
+To set a password, give it on stdin, never as an argument. At least 16 latin letters and digits, with a letter outside a–f:
+```bash
+read -rs P; printf '%s' "$P" | evsys -conf=/etc/conf/config.yml -set-station-password=Wallbox1; unset P
+```
+The command stores a SHA-256 hash in `charge_point_credentials` and exits. A running server picks it up within a minute.
+
 ### API Usage
 
 To use the API, make a POST request to `http://<server_ip>:5001/api` with a JSON body:

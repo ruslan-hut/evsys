@@ -28,6 +28,7 @@ const (
 	MigrationStuckTransactions = 3 // Close transactions abandoned before the sweeper was fixed
 	MigrationWebhooks          = 4 // Indexes for webhook subscribers and outbox
 	MigrationTransactionIdKey  = 5 // Unique transaction_id on transactions
+	MigrationCredentialsKey    = 6 // Unique charge_point_id on charge_point_credentials
 
 	// webhookDeliveredTTL is how long delivered outbox documents are kept before Mongo
 	// removes them. Failed documents have no delivered_at and are kept for inspection.
@@ -82,6 +83,12 @@ func GetMigrations() []Migration {
 			Description: "Create the unique transaction_id index on transactions",
 			Up:          migrationTransactionIdKeyUp,
 			Down:        migrationTransactionIdKeyDown,
+		},
+		{
+			Version:     MigrationCredentialsKey,
+			Description: "Create the unique charge_point_id index on charge_point_credentials",
+			Up:          migrationCredentialsKeyUp,
+			Down:        migrationCredentialsKeyDown,
 		},
 	}
 }
@@ -593,5 +600,35 @@ func migrationTransactionIdKeyUp(ctx context.Context, db *mongo.Database) error 
 // and dropping it would remove the only guard against a duplicate id.
 func migrationTransactionIdKeyDown(_ context.Context, _ *mongo.Database) error {
 	log.Println("Rolling back migration 005: transaction_id index is kept")
+	return nil
+}
+
+const credentialsIndex = "charge_point_id_unique"
+
+// migrationCredentialsKeyUp creates the unique index that keeps one password per charge point.
+func migrationCredentialsKeyUp(ctx context.Context, db *mongo.Database) error {
+	log.Println("Running migration: Create unique charge_point_credentials index")
+
+	_, err := db.Collection(collectionChargePointCredentials).Indexes().CreateOne(
+		ctx,
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "charge_point_id", Value: 1}},
+			Options: options.Index().SetName(credentialsIndex).SetUnique(true),
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create charge_point_credentials index: %w", err)
+	}
+
+	log.Println("Migration completed successfully")
+	return nil
+}
+
+// migrationCredentialsKeyDown drops the index and keeps the hashes: the passwords are set on the
+// charge points by hand, and losing the hashes would mean setting them all again.
+func migrationCredentialsKeyDown(ctx context.Context, db *mongo.Database) error {
+	log.Println("Rolling back migration: Drop charge_point_credentials index")
+
+	_, _ = db.Collection(collectionChargePointCredentials).Indexes().DropOne(ctx, credentialsIndex)
 	return nil
 }

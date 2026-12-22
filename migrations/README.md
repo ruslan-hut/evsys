@@ -137,6 +137,18 @@ failure this migration exists to undo.
 - The rollback does not drop the index: it predates the migration and is the only
   guard against a duplicate transaction id.
 
+### Migration 006: Unique charge_point_id on charge_point_credentials
+**Status:** Available
+**Version:** 6
+**Files:**
+- `006_charge_point_credentials.js` - Forward migration
+- `006_rollback.js` - Rollback script (drops the index, keeps the hashes)
+- `verify_006.js` - Verification checks
+
+**Changes:**
+- Creates the unique index `charge_point_id_unique` on `charge_point_credentials`,
+  the collection of charge point password hashes. No existing document changes.
+
 ## Schema Version Tracking
 
 The current schema version is stored in the `schema_version` collection:
@@ -295,5 +307,5 @@ For issues with migrations:
 
 ---
 
-**Last Updated:** 2026-07-19
-**Current Schema Version:** 3
+**Last Updated:** 2026-12-22
+**Current Schema Version:** 6

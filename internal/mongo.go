@@ -34,6 +34,8 @@ const (
 	collectionWebhookSubscribers = "webhook_subscribers"
 	collectionWebhookOutbox      = "webhook_outbox"
 
+	collectionChargePointCredentials = "charge_point_credentials"
+
 	// collectionSitePowerLog is the dynamic site limit's decision journal (P-146)
 	collectionSitePowerLog = "site_power_log"
 )
@@ -1709,6 +1711,40 @@ func (m *MongoDB) UpdateConnectorProfileVerdict(chargePointId string, connectorI
 	update := bson.M{"$set": bson.M{"last_profile": verdict}}
 	collection := connection.Database(m.database).Collection(collectionConnectors)
 	_, err = collection.UpdateOne(m.ctx, filter, update)
+	return err
+}
+
+// GetChargePointCredentials returns the password hashes of all charge points that have one.
+func (m *MongoDB) GetChargePointCredentials() ([]entity.ChargePointCredentials, error) {
+	connection, err := m.connect()
+	if err != nil {
+		return nil, err
+	}
+	defer m.disconnect(connection)
+
+	collection := connection.Database(m.database).Collection(collectionChargePointCredentials)
+	cursor, err := collection.Find(m.ctx, bson.D{})
+	if err != nil {
+		return nil, err
+	}
+	var credentials []entity.ChargePointCredentials
+	if err = cursor.All(m.ctx, &credentials); err != nil {
+		return nil, err
+	}
+	return credentials, nil
+}
+
+// SaveChargePointCredentials sets or replaces the password hash of one charge point.
+func (m *MongoDB) SaveChargePointCredentials(credentials *entity.ChargePointCredentials) error {
+	connection, err := m.connect()
+	if err != nil {
+		return err
+	}
+	defer m.disconnect(connection)
+
+	collection := connection.Database(m.database).Collection(collectionChargePointCredentials)
+	filter := bson.D{{"charge_point_id", credentials.ChargePointId}}
+	_, err = collection.ReplaceOne(m.ctx, filter, credentials, options.Replace().SetUpsert(true))
 	return err
 }
 

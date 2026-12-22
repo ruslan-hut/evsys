@@ -21,6 +21,7 @@ import (
 	"evsys/ocpp/v201/provisioning"
 	"evsys/ocpp/v201/transactions"
 	"evsys/power"
+	"evsys/stationauth"
 	"evsys/telegram"
 	"evsys/types"
 	"evsys/utility"
@@ -504,6 +505,10 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	cs.featureRegistry = common.GetGlobalRegistry()
 	cs.routingEnabled = false // Default: use legacy routing for backward compatibility
 
+	if err := stationauth.ValidateMode(conf.StationAuth.Mode); err != nil {
+		return cs, err
+	}
+
 	location, err := time.LoadLocation(conf.TimeZone)
 	if err != nil {
 		return cs, fmt.Errorf("time zone %q: %w", conf.TimeZone, err)
@@ -604,6 +609,18 @@ func NewCentralSystem(conf *config.Config) (*CentralSystem, error) {
 	wsServer.AddSupportedSupProtocol("ocpp2.0.1") // Add OCPP 2.0.1 support
 	wsServer.SetMessageHandler(cs.handleIncomingMessage)
 	wsServer.SetWatchdog(systemHandler)
+
+	var credentialsRepo stationauth.Repository
+	if database != nil {
+		credentialsRepo = database
+	}
+	stationAuth, err := stationauth.New(conf.StationAuth.Mode, credentialsRepo, logService)
+	if err != nil {
+		return cs, err
+	}
+	stationAuth.Start()
+	wsServer.SetStationAuth(stationAuth)
+	log.Println("station auth mode: " + conf.StationAuth.Mode)
 
 	cs.server = wsServer
 
